@@ -172,6 +172,19 @@ def load_moderators() -> Set[int]:
     except: pass
     return set()
 
+def load_watched_users() -> Set[int]:
+    try:
+        if os.path.exists("watched_users.txt"):
+            with open("watched_users.txt", "r", encoding="utf-8") as f:
+                return {int(line.strip()) for line in f if line.strip().isdigit()}
+    except: pass
+    return set()
+
+def save_watched_users(watched_set: Set[int]):
+    with open("watched_users.txt", "w", encoding="utf-8") as f:
+        for uid in sorted(watched_set):
+            f.write(f"{uid}\n")
+
 def get_user_tier(uid: int) -> str:
     if uid == OWNER_ID: return 's' 
     try:
@@ -317,7 +330,23 @@ def load_time_settings():
 def save_time_settings():
     with open("active_time.txt", "w", encoding="utf-8") as f: f.write(f"{START_HOUR},{END_HOUR}")
 
+def load_autoreply_settings():
+    global AUTO_REPLY_ENABLED, AUTO_REPLY_TEXT
+    try:
+        if os.path.exists("autoreply_settings.json"):
+            with open("autoreply_settings.json", "r", encoding="utf-8") as f:
+                data = json.load(f)
+                AUTO_REPLY_ENABLED = bool(data.get("enabled", True))
+                if data.get("text"):
+                    AUTO_REPLY_TEXT = data["text"]
+    except: pass
+
+def save_autoreply_settings():
+    with open("autoreply_settings.json", "w", encoding="utf-8") as f:
+        json.dump({"enabled": AUTO_REPLY_ENABLED, "text": AUTO_REPLY_TEXT}, f, ensure_ascii=False, indent=2)
+
 load_time_settings()
+load_autoreply_settings()
 
 def is_owner(uid: int) -> bool: return uid == OWNER_ID
 def is_owner_or_admin(uid: int) -> bool: return uid == OWNER_ID or uid in load_admins()
@@ -339,6 +368,34 @@ async def log_admin_action(context: ContextTypes.DEFAULT_TYPE, action_type: str,
     except: pass
     try: await context.bot.send_message(chat_id=MOD_LOG_CHANNEL_ID, text=mod_log, parse_mode='HTML')
     except: pass
+
+async def notify_watched_user_post(bot, job_info: Dict[str, Any], content_type: str, text_content: str = None):
+    uid = int(job_info.get('user_id', 0))
+    if uid not in load_watched_users():
+        return
+    raw_username = job_info.get('username')
+    display_username = f"@{html.escape(raw_username)}" if raw_username else "Not available"
+    safe_name = html.escape(str(job_info.get('user_name', 'Unknown')))
+    category = html.escape(str(job_info.get('category', 'Post')))
+    alert_text = (
+        f"👁️ <b>WATCHLIST ALERT ({category})</b>\n\n"
+        f"👤 <b>User ID:</b> <code>{uid}</code>\n"
+        f"🏷️ <b>Name:</b> {safe_name}\n"
+        f"🔗 <b>Username:</b> {display_username}\n"
+        f"📝 <b>Type:</b> {html.escape(content_type)}\n"
+    )
+    body_text = text_content if text_content is not None else job_info.get('caption')
+    if body_text:
+        alert_text += f"\n<b>Content:</b>\n{html.escape(body_text)}"
+    try:
+        if content_type == "Photo" and job_info.get('photo'):
+            await bot.send_photo(chat_id=OWNER_ID, photo=job_info['photo'], caption=alert_text[:1024], parse_mode='HTML', read_timeout=30)
+            if len(alert_text) > 1024:
+                await bot.send_message(chat_id=OWNER_ID, text=alert_text[1024:], parse_mode='HTML', read_timeout=20)
+        else:
+            await bot.send_message(chat_id=OWNER_ID, text=alert_text, parse_mode='HTML', read_timeout=20)
+    except:
+        pass
 
 async def is_user_restricted(user_id: int, update: Update=None, context: ContextTypes.DEFAULT_TYPE=None) -> bool:
     if is_owner_or_mod(user_id): return False 
@@ -440,12 +497,12 @@ def get_main_menu(user_id: int):
             [InlineKeyboardButton("📜 T&C Stats", callback_data='menu_tnc_stats'), InlineKeyboardButton("🤬 Banned Words", callback_data='menu_manage_words')],
             [InlineKeyboardButton("👑 Manage Admins", callback_data='menu_manage_admins'), InlineKeyboardButton("👮‍♂️ Manage Mods", callback_data='menu_manage_mods')],
             [InlineKeyboardButton("🚫 Manage Bans", callback_data='menu_manage_bans'), InlineKeyboardButton("⏳ Manage Timeouts", callback_data='menu_manage_timeouts')],
-            [InlineKeyboardButton("🔗 Toggle Links", callback_data='menu_toggle_links'), InlineKeyboardButton("📸 Toggle Photos", callback_data='menu_toggle_photos')],
-            [InlineKeyboardButton("🎁 Gift Sub", callback_data='trig_gift'), InlineKeyboardButton("❌ Revoke Sub", callback_data='trig_revoke')],
-            [InlineKeyboardButton("🚀 Force Post", callback_data='trig_forcepost'), InlineKeyboardButton("🛒 Subscriptions", url=SUB_BOT_URL)],
-            [InlineKeyboardButton("📖 Read Guide", callback_data='menu_guide'), InlineKeyboardButton("👤 My Status", callback_data='menu_my_status')],
-            [InlineKeyboardButton("🗑️ Clear My Queue", callback_data='menu_clear'), InlineKeyboardButton("🗑️ Clear All Queues", callback_data='menu_clear_global')],
-            [InlineKeyboardButton("❌ Close Menu", callback_data='menu_close')]
+            [InlineKeyboardButton("👁️ Watchlist", callback_data='menu_manage_watch'), InlineKeyboardButton("🔗 Toggle Links", callback_data='menu_toggle_links')],
+            [InlineKeyboardButton("📸 Toggle Photos", callback_data='menu_toggle_photos'), InlineKeyboardButton("🎁 Gift Sub", callback_data='trig_gift')],
+            [InlineKeyboardButton("❌ Revoke Sub", callback_data='trig_revoke'), InlineKeyboardButton("🚀 Force Post", callback_data='trig_forcepost')],
+            [InlineKeyboardButton("🛒 Subscriptions", url=SUB_BOT_URL), InlineKeyboardButton("📖 Read Guide", callback_data='menu_guide')],
+            [InlineKeyboardButton("👤 My Status", callback_data='menu_my_status'), InlineKeyboardButton("🗑️ Clear My Queue", callback_data='menu_clear')],
+            [InlineKeyboardButton("🗑️ Clear All Queues", callback_data='menu_clear_global'), InlineKeyboardButton("❌ Close Menu", callback_data='menu_close')]
         ]
     elif is_owner_or_admin(user_id):
         role_title = "🛡️ Admin Panel"
@@ -483,6 +540,7 @@ async def execute_post_text(bot, job_info):
         append_post_history(msg.message_id, job_info['user_id'])
         await bot.send_message(chat_id=LOG_CHANNEL_ID, text=create_log_message(job_info, "Text", job_info['text']), parse_mode='HTML', read_timeout=20)
         await bot.send_message(chat_id=MOD_LOG_CHANNEL_ID, text=create_mod_log_message(job_info, "Text", job_info['text']), parse_mode='HTML', read_timeout=20)
+        await notify_watched_user_post(bot, job_info, "Text", job_info['text'])
     except: pass
 
 async def execute_post_photo(bot, job_info):
@@ -493,6 +551,7 @@ async def execute_post_photo(bot, job_info):
         await bot.send_message(chat_id=LOG_CHANNEL_ID, text=create_log_message(job_info, "Photo"), parse_mode='HTML', read_timeout=30)
         await bot.send_photo(chat_id=MOD_LOG_CHANNEL_ID, photo=job_info['photo'], caption=job_info['caption'])
         await bot.send_message(chat_id=MOD_LOG_CHANNEL_ID, text=create_mod_log_message(job_info, "Photo"), parse_mode='HTML', read_timeout=30)
+        await notify_watched_user_post(bot, job_info, "Photo", job_info.get('caption'))
     except: pass
 
 async def persistent_queue_worker(context: ContextTypes.DEFAULT_TYPE):
@@ -730,6 +789,42 @@ async def remove_mod(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool
         await log_admin_action(context, "Remove Moderator", update.message.from_user, target, "Demoted from moderator")
         return True
     except: return False
+
+async def watch_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if not is_owner(update.message.from_user.id): return False
+    try:
+        target = int(context.args[0])
+        watched = load_watched_users()
+        watched.add(target)
+        save_watched_users(watched)
+        await update.message.reply_text(f"👁️ User <code>{target}</code> is now being silently watched.", parse_mode='HTML')
+        return True
+    except:
+        await update.message.reply_text("❌ Format: /watch <user_id>")
+        return False
+
+async def unwatch_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if not is_owner(update.message.from_user.id): return False
+    try:
+        target = int(context.args[0])
+        watched = load_watched_users()
+        watched.discard(target)
+        save_watched_users(watched)
+        await update.message.reply_text(f"✅ Removed user <code>{target}</code> from watchlist.", parse_mode='HTML')
+        return True
+    except:
+        await update.message.reply_text("❌ Format: /unwatch <user_id>")
+        return False
+
+async def list_watched_users(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if not is_owner(update.message.from_user.id): return False
+    watched = sorted(load_watched_users())
+    if not watched:
+        await update.message.reply_text("👁️ Watchlist is currently empty.")
+    else:
+        formatted = "\n".join(f"• <code>{uid}</code>" for uid in watched)
+        await update.message.reply_text(f"👁️ <b>Watched Users ({len(watched)}):</b>\n{formatted}", parse_mode='HTML')
+    return True
 
 async def set_time(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     if not is_owner(update.message.from_user.id): return False
@@ -983,6 +1078,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/removemod &lt;id&gt; - Remove moderator\n"
             "/addadmin &lt;id&gt; - Add admin (Dev only)\n"
             "/removeadmin &lt;id&gt; - Remove admin (Dev only)\n"
+            "/watch &lt;id&gt; - Silently watch user posts (Dev only)\n"
+            "/unwatch &lt;id&gt; - Remove user from watchlist (Dev only)\n"
+            "/watchlist - List watched users (Dev only)\n"
             "/addban &lt;word&gt; - Add banned word\n"
             "/removeban &lt;word&gt; - Remove banned word\n"
             "/settime &lt;start&gt; &lt;end&gt; - Set active hours (24h)\n"
@@ -1078,6 +1176,8 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         if not is_owner_or_admin(user_id): return
         target_uid = int(query.data.split('_')[2])
         await query.edit_message_text(f"❌ Rejected User {target_uid} as Moderator.")
+        try: await context.bot.send_message(chat_id=target_uid, text="❌ Thank you for your interest, but your request to become a Moderator has been declined.")
+        except: pass
         return
 
     elif query.data == 'submit_confession':
@@ -1232,6 +1332,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"👥 <b>Total Users:</b> <code>{len(load_known_users())}</code>\n"
             f"✅ <b>Agreed Users (Main):</b> <code>{len(load_agreed_users())}</code>\n"
             f"🚫 <b>Banned Users:</b> <code>{len(load_banned_users())}</code>\n"
+            f"👁️ <b>Watched Users:</b> <code>{len(load_watched_users())}</code>\n"
             f"🛡️ <b>Admins:</b> <code>{len(load_admins())}</code>\n"
             f"👮‍♂️ <b>Moderators:</b> <code>{len(load_moderators())}</code>\n"
             f"⏳ <b>Uptime:</b> <code>{uptime_str}</code>\n\n"
@@ -1323,6 +1424,23 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         ])
         await query.edit_message_text(text=txt, parse_mode='HTML', reply_markup=markup)
 
+    elif query.data == 'menu_manage_watch':
+        if not is_owner(user_id): return
+        txt = "👁️ <b>Silent Watchlist Management (Dev Only)</b>\nWatched users are never notified. You will receive an alert whenever a watched user's post is published."
+        markup = InlineKeyboardMarkup([
+            [InlineKeyboardButton("👁️ View Watched", callback_data='menu_view_watch')],
+            [InlineKeyboardButton("➕ Watch User", callback_data='trig_watch'), InlineKeyboardButton("➖ Unwatch User", callback_data='trig_unwatch')],
+            [InlineKeyboardButton("◀️ Back", callback_data='menu_back')]
+        ])
+        await query.edit_message_text(text=txt, parse_mode='HTML', reply_markup=markup)
+
+    elif query.data == 'menu_view_watch':
+        if not is_owner(user_id): return
+        watched = sorted(load_watched_users())
+        body = "\n".join(f"• <code>{uid}</code>" for uid in watched) if watched else "None."
+        markup = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data='menu_manage_watch')]])
+        await query.edit_message_text(text=f"👁️ <b>Watched Users:</b>\n{body}", parse_mode='HTML', reply_markup=markup)
+
     elif query.data == 'menu_manage_bans':
         if not is_owner_or_admin(user_id): return
         txt = "🚫 <b>Ban Management (Admin Only)</b>\nChoose an action below:"
@@ -1359,7 +1477,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.edit_message_text(text=txt, parse_mode='HTML', reply_markup=markup)
 
     elif query.data.startswith('trig_'):
-        owner_only_actions = ['trig_addmod', 'trig_rmmod', 'trig_settime', 'trig_setautoreply', 'trig_gift', 'trig_revoke', 'trig_forcepost', 'trig_addadmin', 'trig_rmadmin']
+        owner_only_actions = ['trig_addmod', 'trig_rmmod', 'trig_settime', 'trig_setautoreply', 'trig_gift', 'trig_revoke', 'trig_forcepost', 'trig_addadmin', 'trig_rmadmin', 'trig_watch', 'trig_unwatch']
         admin_only_actions = ['trig_ban', 'trig_unban', 'trig_addword', 'trig_rmword']
         
         if query.data in owner_only_actions and not is_owner(user_id):
@@ -1379,6 +1497,8 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             'trig_rmmod': "➖ <b>Remove Moderator</b>\nPlease send the User ID to demote.\n<i>Example:</i> <code>123456789</code>",
             'trig_addadmin': "➕ <b>Add Admin</b>\nPlease send the User ID to promote.\n<i>Example:</i> <code>123456789</code>",
             'trig_rmadmin': "➖ <b>Remove Admin</b>\nPlease send the User ID to demote.\n<i>Example:</i> <code>123456789</code>",
+            'trig_watch': "👁️ <b>Watch User</b>\nPlease send the User ID to silently watch.\n<i>Example:</i> <code>123456789</code>",
+            'trig_unwatch': "➖ <b>Unwatch User</b>\nPlease send the User ID to remove from watchlist.\n<i>Example:</i> <code>123456789</code>",
             'trig_addword': "➕ <b>Add Banned Word</b>\nPlease send the word you want to ban.\n<i>Example:</i> <code>badword</code>",
             'trig_rmword': "➖ <b>Remove Banned Word</b>\nPlease send the word you want to unban.\n<i>Example:</i> <code>badword</code>",
             'trig_settime': "✏️ <b>Set Active Time</b>\nPlease send the Start and End hours (24h format).\n<i>Example for 9PM to 6PM:</i> <code>21 18</code>",
@@ -1408,6 +1528,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         admin_commands = {
             'timeout': timeout_user, 'untimeout': remove_timeout, 'ban': ban_user, 'unban': unban_user,
             'addmod': add_mod, 'removemod': remove_mod, 'addadmin': add_admin, 'removeadmin': remove_admin,
+            'watch': watch_user, 'unwatch': unwatch_user, 'watchlist': list_watched_users,
             'addban': add_banned_word, 'removeban': remove_banned_word,
             'settime': set_time, 'gift': gift_subscription, 'revoke': revoke_subscription,
             'clearqueue': clear_queue, 'clearallqueue': clear_all_queue, 'broadcast': broadcast, 'msg': msg_user,
@@ -1431,6 +1552,8 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif state == 'trig_rmmod': success = await remove_mod(update, context)
         elif state == 'trig_addadmin': success = await add_admin(update, context)
         elif state == 'trig_rmadmin': success = await remove_admin(update, context)
+        elif state == 'trig_watch': success = await watch_user(update, context)
+        elif state == 'trig_unwatch': success = await unwatch_user(update, context)
         elif state == 'trig_addword': success = await add_banned_word(update, context)
         elif state == 'trig_rmword': success = await remove_banned_word(update, context)
         elif state == 'trig_settime': success = await set_time(update, context)
@@ -1524,7 +1647,7 @@ def main():
     application.job_queue.run_repeating(persistent_queue_worker, interval=5, first=5)
     application.add_error_handler(error_handler)
     
-    for cmd, func in [("start", start), ("cancel", cancel), ("settime", set_time), ("broadcast", broadcast), ("ban", ban_user), ("unban", unban_user), ("addmod", add_mod), ("removemod", remove_mod), ("timeout", timeout_user), ("untimeout", remove_timeout), ("addban", add_banned_word), ("removeban", remove_banned_word), ("revoke", revoke_subscription), ("gift", gift_subscription), ("clearqueue", clear_queue), ("clearallqueue", clear_all_queue), ("forcepost", force_post), ("msg", msg_user), ("addadmin", add_admin), ("removeadmin", remove_admin)]:
+    for cmd, func in [("start", start), ("cancel", cancel), ("settime", set_time), ("broadcast", broadcast), ("ban", ban_user), ("unban", unban_user), ("addmod", add_mod), ("removemod", remove_mod), ("watch", watch_user), ("unwatch", unwatch_user), ("watchlist", list_watched_users), ("timeout", timeout_user), ("untimeout", remove_timeout), ("addban", add_banned_word), ("removeban", remove_banned_word), ("revoke", revoke_subscription), ("gift", gift_subscription), ("clearqueue", clear_queue), ("clearallqueue", clear_all_queue), ("forcepost", force_post), ("msg", msg_user), ("addadmin", add_admin), ("removeadmin", remove_admin)]:
         application.add_handler(CommandHandler(cmd, func))
 
     application.add_handler(ConversationHandler(
@@ -1535,7 +1658,7 @@ def main():
 
     application.add_handler(CallbackQueryHandler(menu_button_handler, pattern='^(menu_|trig_|toggle_|tc_|submit_|req_mod|app_mod_|rej_mod_)'))
     application.add_handler(MessageHandler(filters.FORWARDED, handle_delete))
-    application.add_handler(MessageHandler((filters.ChatType.SUPERGROUP | filters.ChatType.GROUPS) & ~filters.COMMAND, group_auto_reply))
+    application.add_handler((MessageHandler((filters.ChatType.SUPERGROUP | filters.ChatType.GROUPS) & ~filters.COMMAND, group_auto_reply)))
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, handle_photo_input))
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_text_input))
 
