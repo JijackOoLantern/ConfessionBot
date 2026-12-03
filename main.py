@@ -240,30 +240,30 @@ def save_persistent_queue(queue_list: list):
 def load_tier_times() -> Dict[str, datetime.datetime]:
     try:
         if os.path.exists("tier_times_main.json"):
-            with open("tier_times_main.json", "r") as f:
+            with open("tier_times_main.json", "r", encoding="utf-8") as f:
                 data = json.load(f)
                 return {k: datetime.datetime.fromtimestamp(v, TIMEZONE) for k, v in data.items()}
     except: pass
     return {}
 
 def save_tier_times(times_dict: Dict[str, datetime.datetime]):
-    with open("tier_times_main.json", "w") as f: json.dump({k: v.timestamp() for k, v in times_dict.items()}, f)
+    with open("tier_times_main.json", "w", encoding="utf-8") as f: json.dump({k: v.timestamp() for k, v in times_dict.items()}, f)
 
 def load_ad_reminders() -> Dict[str, int]:
     try:
         if os.path.exists("ad_reminders.json"):
-            with open("ad_reminders.json", "r") as f: return json.load(f)
+            with open("ad_reminders.json", "r", encoding="utf-8") as f: return json.load(f)
     except: pass
     return {}
 
 def save_ad_reminders(data: Dict[str, int]):
-    with open("ad_reminders.json", "w") as f: json.dump(data, f)
+    with open("ad_reminders.json", "w", encoding="utf-8") as f: json.dump(data, f)
 
 def get_daily_usage(uid: int) -> int:
     today = datetime.datetime.now(TIMEZONE).strftime('%Y-%m-%d')
     try:
         if os.path.exists("daily_usage_shared.json"):
-            with open("daily_usage_shared.json", "r") as f:
+            with open("daily_usage_shared.json", "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if str(uid) in data and data[str(uid)]['date'] == today: return data[str(uid)]['count']
     except: pass
@@ -274,11 +274,11 @@ def increment_daily_usage(uid: int):
     data = {}
     try:
         if os.path.exists("daily_usage_shared.json"):
-            with open("daily_usage_shared.json", "r") as f: data = json.load(f)
+            with open("daily_usage_shared.json", "r", encoding="utf-8") as f: data = json.load(f)
     except: pass
     if str(uid) not in data or data[str(uid)]['date'] != today: data[str(uid)] = {'date': today, 'count': 0}
     data[str(uid)]['count'] += 1
-    with open("daily_usage_shared.json", "w") as f: json.dump(data, f)
+    with open("daily_usage_shared.json", "w", encoding="utf-8") as f: json.dump(data, f)
 
 def append_post_history(message_id: int, user_id: int):
     with open("post_history_main.txt", "a", encoding="utf-8") as f: f.write(f"{message_id},{user_id},0\n")
@@ -534,7 +534,7 @@ def get_main_menu(user_id: int):
             [InlineKeyboardButton("🗑️ Clear My Queue", callback_data='menu_clear'), InlineKeyboardButton("❌ Close Menu", callback_data='menu_close')]
         ]
     if TICKET_APP_URL.startswith('https://'):
-    keyboard.insert(0, [InlineKeyboardButton("🎫 Support Tickets", web_app=WebAppInfo(url=TICKET_APP_URL))])
+        keyboard.insert(0, [InlineKeyboardButton("🎫 Support Tickets", web_app=WebAppInfo(url=TICKET_APP_URL))])
     return role_title, InlineKeyboardMarkup(keyboard)
 
 async def execute_post_text(bot, job_info):
@@ -1661,7 +1661,7 @@ def main():
 
     application.add_handler(CallbackQueryHandler(menu_button_handler, pattern='^(menu_|trig_|toggle_|tc_|submit_|req_mod|app_mod_|rej_mod_)'))
     application.add_handler(MessageHandler(filters.FORWARDED, handle_delete))
-    application.add_handler((MessageHandler((filters.ChatType.SUPERGROUP | filters.ChatType.GROUPS) & ~filters.COMMAND, group_auto_reply)))
+    application.add_handler(MessageHandler((filters.ChatType.SUPERGROUP | filters.ChatType.GROUPS) & ~filters.COMMAND, group_auto_reply))
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.PHOTO, handle_photo_input))
     application.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_text_input))
 
