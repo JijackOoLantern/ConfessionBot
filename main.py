@@ -119,6 +119,13 @@ pending_submissions: Dict[int, Dict[str, Any]] = {}
 action_states: Dict[int, str] = {}
 AWAITING_HELP_MESSAGE = 0
 
+def get_ticket_keyboard():
+    if TICKET_APP_URL.startswith('https://'):
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎫 Open Support / Appeal Ticket", web_app=WebAppInfo(url=TICKET_APP_URL))]
+        ])
+    return None
+
 def load_banned_words() -> Set[str]:
     try:
         if os.path.exists("banned_words.txt"):
@@ -247,7 +254,7 @@ def load_tier_times() -> Dict[str, datetime.datetime]:
     return {}
 
 def save_tier_times(times_dict: Dict[str, datetime.datetime]):
-    with open("tier_times_main.json", "w", encoding="utf-8") as f: json.dump({k: v.timestamp() for k, v in times_dict.items()}, f)
+    with open("tier_times_main.json", "w") as f: json.dump({k: v.timestamp() for k, v in times_dict.items()}, f)
 
 def load_ad_reminders() -> Dict[str, int]:
     try:
@@ -257,7 +264,7 @@ def load_ad_reminders() -> Dict[str, int]:
     return {}
 
 def save_ad_reminders(data: Dict[str, int]):
-    with open("ad_reminders.json", "w", encoding="utf-8") as f: json.dump(data, f)
+    with open("ad_reminders.json", "w") as f: json.dump(data, f)
 
 def get_daily_usage(uid: int) -> int:
     today = datetime.datetime.now(TIMEZONE).strftime('%Y-%m-%d')
@@ -400,11 +407,15 @@ async def notify_watched_user_post(bot, job_info: Dict[str, Any], content_type: 
 
 async def is_user_restricted(user_id: int, update: Update=None, context: ContextTypes.DEFAULT_TYPE=None) -> bool:
     if is_owner_or_mod(user_id): return False 
+    ticket_markup = get_ticket_keyboard()
     banned = load_banned_users()
     if user_id in banned:
-        msg = f"🚫 You are permanently banned.\n<b>Reason:</b> {html.escape(banned[user_id])}"
-        if update: await update.message.reply_text(msg, parse_mode='HTML')
-        elif context: await context.bot.send_message(user_id, msg, parse_mode='HTML')
+        msg = (
+            f"🚫 You are permanently banned.\n<b>Reason:</b> {html.escape(banned[user_id])}\n\n"
+            f"🎫 <i>Need to submit an appeal or contact support? Tap the button below or send /ticket.</i>"
+        )
+        if update: await update.message.reply_text(msg, parse_mode='HTML', reply_markup=ticket_markup)
+        elif context: await context.bot.send_message(user_id, msg, parse_mode='HTML', reply_markup=ticket_markup)
         return True
         
     timeouts = load_timeouts()
@@ -413,9 +424,14 @@ async def is_user_restricted(user_id: int, update: Update=None, context: Context
         reason = timeouts[user_id]['reason']
         rem = expiry - time.time()
         if rem > 0:
-            msg = f"⏳ You are in timeout. Please wait another {format_duration(rem)}.\n<b>Reason:</b> {html.escape(reason)}\n\n💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>"
-            if update: await update.message.reply_text(msg, parse_mode='HTML')
-            elif context: await context.bot.send_message(user_id, msg, parse_mode='HTML')
+            msg = (
+                f"⏳ You are in timeout. Please wait another {format_duration(rem)}.\n"
+                f"<b>Reason:</b> {html.escape(reason)}\n\n"
+                f"💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>\n"
+                f"🎫 <i>To submit an appeal or open a support ticket, tap the button below or send /ticket.</i>"
+            )
+            if update: await update.message.reply_text(msg, parse_mode='HTML', reply_markup=ticket_markup)
+            elif context: await context.bot.send_message(user_id, msg, parse_mode='HTML', reply_markup=ticket_markup)
             return True
         else:
             del timeouts[user_id]
@@ -932,8 +948,14 @@ async def timeout_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
         try:
             await context.bot.send_message(
                 chat_id=target_id,
-                text=f"📢 <b>Timeout Notice</b>\nYou have been timed out for {duration_str}.\n<b>Reason:</b> {html.escape(reason)}\n\n💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>",
-                parse_mode='HTML'
+                text=(
+                    f"📢 <b>Timeout Notice</b>\nYou have been timed out for {duration_str}.\n"
+                    f"<b>Reason:</b> {html.escape(reason)}\n\n"
+                    f"💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>\n"
+                    f"🎫 <i>If you believe this was a mistake, tap the button below or send /ticket to submit an appeal.</i>"
+                ),
+                parse_mode='HTML',
+                reply_markup=get_ticket_keyboard()
             )
         except: pass
         await log_admin_action(context, "Timeout", user, target_id, f"{reason} (Cleared {cleared_count} posts)", duration_str)
@@ -1068,11 +1090,24 @@ async def force_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool
         return True
     except: return False
 
+async def ticket_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.from_user: return
+    markup = get_ticket_keyboard()
+    if not markup:
+        await update.message.reply_text("❌ Support Ticket Mini App is not configured yet.")
+        return
+    await update.message.reply_text(
+        "🎫 <b>Support & Appeal Tickets</b>\n\nTap the button below to open the ticket desk, check your existing tickets, or submit a new issue/appeal:",
+        parse_mode='HTML',
+        reply_markup=markup
+    )
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.message.from_user.id
     if is_owner_or_admin(user_id):
         help_text = (
             "🛠️ <b>Admin & Dev Commands:</b>\n"
+            "/ticket - Open Support Ticket Mini App\n"
             "/ban &lt;id&gt; [reason] - Ban user\n"
             "/unban &lt;id&gt; - Unban user\n"
             "/timeout &lt;id&gt; &lt;mins&gt; [reason] - Timeout user\n"
@@ -1099,6 +1134,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif is_owner_or_mod(user_id):
         help_text = (
             "🛠️ <b>Moderator Commands:</b>\n"
+            "/ticket - Open Support Ticket Mini App\n"
             "/timeout &lt;id&gt; &lt;mins&gt; [reason] - Timeout user\n"
             "/untimeout &lt;id&gt; - Remove timeout\n"
             "/clearqueue - Clear your pending items\n"
@@ -1587,7 +1623,18 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             save_persistent_queue(pq)
             
             await update.message.reply_text(f"⚠️ <b>Timeout Applied (1 Minute)</b>\n\nYou typed 'delete'. To delete a confession, you must forward the actual message from the channel here.\n\n{GUIDE_TEXT}", parse_mode='HTML')
-            try: await context.bot.send_message(chat_id=user_id, text=f"📢 <b>Timeout Notice</b>\nYou have been timed out for 1 minute.\n<b>Reason:</b> Invalid deletion attempt.\n\n💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>", parse_mode='HTML')
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=(
+                        f"📢 <b>Timeout Notice</b>\nYou have been timed out for 1 minute.\n"
+                        f"<b>Reason:</b> Invalid deletion attempt.\n\n"
+                        f"💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>\n"
+                        f"🎫 <i>Need help or want to appeal? Tap the button below or send /ticket.</i>"
+                    ),
+                    parse_mode='HTML',
+                    reply_markup=get_ticket_keyboard()
+                )
             except: pass
             await log_admin_action(context, "Timeout (Auto)", "System", user_id, "Invalid deletion attempt ('delete')", "1 minute")
             return
@@ -1650,7 +1697,7 @@ def main():
     application.job_queue.run_repeating(persistent_queue_worker, interval=5, first=5)
     application.add_error_handler(error_handler)
     
-    for cmd, func in [("start", start), ("cancel", cancel), ("settime", set_time), ("broadcast", broadcast), ("ban", ban_user), ("unban", unban_user), ("addmod", add_mod), ("removemod", remove_mod), ("watch", watch_user), ("unwatch", unwatch_user), ("watchlist", list_watched_users), ("timeout", timeout_user), ("untimeout", remove_timeout), ("addban", add_banned_word), ("removeban", remove_banned_word), ("revoke", revoke_subscription), ("gift", gift_subscription), ("clearqueue", clear_queue), ("clearallqueue", clear_all_queue), ("forcepost", force_post), ("msg", msg_user), ("addadmin", add_admin), ("removeadmin", remove_admin)]:
+    for cmd, func in [("start", start), ("ticket", ticket_command), ("cancel", cancel), ("settime", set_time), ("broadcast", broadcast), ("ban", ban_user), ("unban", unban_user), ("addmod", add_mod), ("removemod", remove_mod), ("watch", watch_user), ("unwatch", unwatch_user), ("watchlist", list_watched_users), ("timeout", timeout_user), ("untimeout", remove_timeout), ("addban", add_banned_word), ("removeban", remove_banned_word), ("revoke", revoke_subscription), ("gift", gift_subscription), ("clearqueue", clear_queue), ("clearallqueue", clear_all_queue), ("forcepost", force_post), ("msg", msg_user), ("addadmin", add_admin), ("removeadmin", remove_admin)]:
         application.add_handler(CommandHandler(cmd, func))
 
     application.add_handler(ConversationHandler(
