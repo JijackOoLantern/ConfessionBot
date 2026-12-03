@@ -18,7 +18,7 @@ try:
 except ImportError:
     pass
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.ext import (
     ApplicationBuilder, MessageHandler, filters, CommandHandler,
     ConversationHandler, CallbackQueryHandler, ContextTypes, Application
@@ -33,6 +33,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 try:
     TOKEN = os.environ.get('BOT_TOKEN')
     SUB_BOT_URL = os.environ.get('SUB_BOT_URL', 'https://t.me/')
+    TICKET_APP_URL = os.environ.get('TICKET_APP_URL', '').strip()
     CHANNEL_ID = os.environ.get('CHANNEL_ID')
     OWNER_ID_STR = os.environ.get('OWNER_ID')
     LOG_CHANNEL_ID = os.environ.get('LOG_CHANNEL_ID')
@@ -532,6 +533,8 @@ def get_main_menu(user_id: int):
             [InlineKeyboardButton("🛡️ Become Moderator", callback_data='req_mod')],
             [InlineKeyboardButton("🗑️ Clear My Queue", callback_data='menu_clear'), InlineKeyboardButton("❌ Close Menu", callback_data='menu_close')]
         ]
+    if TICKET_APP_URL.startswith('https://'):
+    keyboard.insert(0, [InlineKeyboardButton("🎫 Support Tickets", web_app=WebAppInfo(url=TICKET_APP_URL))])
     return role_title, InlineKeyboardMarkup(keyboard)
 
 async def execute_post_text(bot, job_info):
