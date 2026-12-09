@@ -62,6 +62,10 @@ MAX_OPEN_TICKETS_PER_USER = 2
 NOTIFY_COOLDOWN_SECONDS = 15
 AUTO_CLOSE_HOURS = 48
 
+# Cache failed Telegram getChat lookups for 30 minutes to avoid slowing down page loads
+TG_LOOKUP_FAIL_CACHE: Dict[int, float] = {}
+TG_LOOKUP_RETRY_SECONDS = 1800
+
 CATEGORIES = [
     "Report a Post",
     "Timeout / Ban Appeal",
@@ -207,6 +211,24 @@ def init_db():
                 started_at REAL NOT NULL,
                 expiry REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS staff_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER NOT NULL,
+                actor_name TEXT,
+                actor_username TEXT,
+                actor_role TEXT NOT NULL,
+                action_category TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                target_id INTEGER,
+                target_name TEXT,
+                target_username TEXT,
+                channel_type TEXT,
+                duration TEXT,
+                details TEXT,
+                source TEXT NOT NULL DEFAULT 'dashboard',
+                created_at REAL NOT NULL
+            );
         """)
         conn.commit()
 
@@ -232,6 +254,109 @@ def get_directory_map(conn: sqlite3.Connection) -> Dict[int, Dict[str, str]]:
             'username': row['username'] or ''
         }
     return result
+
+
+def resolve_user_identity(
+    conn: sqlite3.Connection,
+    user_id: int,
+    dir_map: Dict[int, Dict[str, str]],
+    fetch_budget: Optional[List[int]] = None
+) -> Dict[str, str]:
+    """
+    Returns {'user_name': ..., 'username': ...} for Owner-only views.
+    Uses local user_directory first, then falls back to Telegram getChat API and caches the result.
+    """
+    uid = int(user_id)
+    existing = dir_map.get(uid)
+    if existing and (existing.get('user_name') or existing.get('username')):
+        return existing
+
+    if uid <= 0:
+        return {'user_name': '', 'username': ''}
+
+    # Check live fetch budget so a long list never stalls
+    if fetch_budget is not None and fetch_budget[0] <= 0:
+        return existing or {'user_name': '', 'username': ''}
+
+    now = time.time()
+    last_fail = TG_LOOKUP_FAIL_CACHE.get(uid)
+    if last_fail and (now - last_fail) < TG_LOOKUP_RETRY_SECONDS:
+        return existing or {'user_name': '', 'username': ''}
+
+    if fetch_budget is not None:
+        fetch_budget[0] -= 1
+
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            for token in VALID_BOT_TOKENS:
+                resp = client.get(f"https://api.telegram.org/bot{token}/getChat", params={'chat_id': uid})
+                data = resp.json()
+                if data.get('ok') and data.get('result'):
+                    res = data['result']
+                    first = str(res.get('first_name') or '').strip()
+                    last = str(res.get('last_name') or '').strip()
+                    full_name = f"{first} {last}".strip()
+                    username = str(res.get('username') or '').strip()
+                    if full_name or username:
+                        conn.execute(
+                            "INSERT INTO user_directory (user_id, user_name, username, updated_at) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(user_id) DO UPDATE SET user_name = excluded.user_name, username = excluded.username, updated_at = excluded.updated_at",
+                            (uid, full_name, username, now)
+                        )
+                        conn.commit()
+                        resolved = {'user_name': full_name, 'username': username}
+                        dir_map[uid] = resolved
+                        TG_LOOKUP_FAIL_CACHE.pop(uid, None)
+                        return resolved
+    except Exception:
+        pass
+
+    TG_LOOKUP_FAIL_CACHE[uid] = now
+    return existing or {'user_name': '', 'username': ''}
+
+
+def record_staff_action(
+    actor: Dict[str, Any],
+    action_category: str,
+    action_type: str,
+    target_id: Optional[int] = None,
+    details: str = '',
+    duration: Optional[str] = None,
+    channel_type: Optional[str] = None,
+    source: str = 'dashboard'
+):
+    try:
+        actor_id = int(actor.get('id', 0))
+        actor_name = str(actor.get('name') or '')
+        actor_username = str(actor.get('username') or '')
+        actor_role = str(actor.get('role') or get_user_role(actor_id))
+
+        target_name = ''
+        target_username = ''
+        with get_db() as conn:
+            if target_id is not None:
+                row = conn.execute(
+                    "SELECT user_name, username FROM user_directory WHERE user_id = ?",
+                    (int(target_id),)
+                ).fetchone()
+                if row:
+                    target_name = row['user_name'] or ''
+                    target_username = row['username'] or ''
+            conn.execute(
+                "INSERT INTO staff_actions "
+                "(actor_id, actor_name, actor_username, actor_role, action_category, action_type, target_id, target_name, target_username, channel_type, duration, details, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    actor_id, actor_name, actor_username, actor_role,
+                    action_category, action_type,
+                    int(target_id) if target_id is not None else None,
+                    target_name, target_username,
+                    channel_type, duration, details, source, time.time()
+                )
+            )
+            conn.commit()
+    except Exception as e:
+        print(f"Record staff action error: {e}")
 
 
 # ==========================================
@@ -953,7 +1078,8 @@ def api_me(tg_user):
         'takeover_tickets': is_admin_or_owner_role(role),
         'manage_team': is_owner_role(role),
         'manage_subscribers': is_owner_role(role),
-        'manage_watchlist': is_owner_role(role)
+        'manage_watchlist': is_owner_role(role),
+        'view_staff_actions': is_owner_role(role)
     }
 
     return jsonify({
@@ -1283,6 +1409,14 @@ def api_escalate_ticket(tg_user, ticket_id: int):
         ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         serialized = serialize_ticket(conn, ticket, tg_user['role'])
 
+    record_staff_action(
+        tg_user,
+        action_category='ticket',
+        action_type='Escalate Ticket',
+        target_id=int(ticket['user_id']),
+        details=f"Ticket #{ticket_id} ({ticket['subject']})" + (f" — Note: {reason}" if reason else "")
+    )
+
     notify_managers(
         f"🚨 <b>Ticket #{ticket_id} Escalated</b>\n\n"
         f"<b>Subject:</b> {html.escape(ticket['subject'])}\n"
@@ -1330,6 +1464,14 @@ def api_takeover_ticket(tg_user, ticket_id: int):
         ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         serialized = serialize_ticket(conn, ticket, tg_user['role'])
 
+    record_staff_action(
+        tg_user,
+        action_category='ticket',
+        action_type='Takeover Ticket',
+        target_id=int(ticket['user_id']),
+        details=f"Took over Ticket #{ticket_id} ({ticket['subject']})"
+    )
+
     notify_user(
         ticket['user_id'],
         f"⚡ <b>Ticket #{ticket_id} Update</b>\nA Manager ({html.escape(mgr_prof['display_name'])}) has taken over your ticket.",
@@ -1376,6 +1518,14 @@ def api_close_ticket(tg_user, ticket_id: int):
         ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         serialized = serialize_ticket(conn, ticket, tg_user['role'])
 
+    record_staff_action(
+        tg_user,
+        action_category='ticket',
+        action_type='Close Ticket',
+        target_id=int(ticket['user_id']),
+        details=f"Closed Ticket #{ticket_id} ({ticket['subject']})"
+    )
+
     notify_user(
         ticket['user_id'],
         f"✅ <b>Ticket #{ticket_id} Closed</b>\n\n"
@@ -1413,6 +1563,14 @@ def api_reopen_ticket(tg_user, ticket_id: int):
         conn.commit()
         ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
         serialized = serialize_ticket(conn, ticket, tg_user['role'])
+
+    record_staff_action(
+        tg_user,
+        action_category='ticket',
+        action_type='Reopen Ticket',
+        target_id=int(ticket['user_id']),
+        details=f"Reopened Ticket #{ticket_id} ({ticket['subject']})"
+    )
 
     notify_user(
         ticket['user_id'],
@@ -1460,7 +1618,6 @@ def api_list_post_logs(tg_user):
             if owner_view:
                 haystack = f"{uid} {r['user_name']} {r['username'] or ''} {content} {r['message_id']}".lower()
             else:
-                # Non-owners cannot search by hidden name/username
                 haystack = f"{uid} {content} {r['message_id']}".lower()
             if search not in haystack:
                 continue
@@ -1548,7 +1705,16 @@ def api_combo_punish(tg_user, log_id: int):
 
     duration_str = format_duration(minutes * 60)
 
-    # 5. Notify the timed-out user (with appeal button)
+    record_staff_action(
+        tg_user,
+        action_category='combo',
+        action_type='Delete + 1-Week Timeout',
+        target_id=target_uid,
+        channel_type=channel_type,
+        duration=duration_str,
+        details=f"{reason} (Msg #{log_row['message_id']} {'deleted' if deleted_ok else 'already gone'}, cleared {cleared_count} queued)"
+    )
+
     notify_user(
         target_uid,
         f"📢 <b>Timeout Notice</b>\n"
@@ -1560,7 +1726,6 @@ def api_combo_punish(tg_user, log_id: int):
         include_ticket_btn=True
     )
 
-    # 6. Audit logs
     log_dashboard_action(
         "Combo Delete + Timeout",
         tg_user,
@@ -1593,24 +1758,25 @@ def api_list_timeouts(tg_user):
     owner_view = is_owner_role(role)
     timeouts = load_timeouts()
     now = time.time()
+    fetch_budget = [12]
 
     with get_db() as conn:
         dir_map = get_directory_map(conn) if owner_view else {}
 
-    items = []
-    for uid, data in sorted(timeouts.items(), key=lambda x: float(x[1]['expiry'])):
-        rem = float(data['expiry']) - now
-        if rem <= 0:
-            continue
-        info = dir_map.get(uid, {}) if owner_view else {}
-        items.append({
-            'user_id': uid,
-            'user_name': info.get('user_name') if owner_view else None,
-            'username': info.get('username') if owner_view else None,
-            'expiry': float(data['expiry']),
-            'remaining_str': format_duration(rem),
-            'reason': str(data['reason'])
-        })
+        items = []
+        for uid, data in sorted(timeouts.items(), key=lambda x: float(x[1]['expiry'])):
+            rem = float(data['expiry']) - now
+            if rem <= 0:
+                continue
+            info = resolve_user_identity(conn, uid, dir_map, fetch_budget) if owner_view else {}
+            items.append({
+                'user_id': uid,
+                'user_name': (info.get('user_name') or '') if owner_view else None,
+                'username': (info.get('username') or '') if owner_view else None,
+                'expiry': float(data['expiry']),
+                'remaining_str': format_duration(rem),
+                'reason': str(data['reason'])
+            })
     return jsonify({'timeouts': items})
 
 
@@ -1641,6 +1807,15 @@ def api_add_timeout(tg_user):
     cleared = clear_user_pending_queues(target_uid)
 
     duration_str = format_duration(minutes * 60)
+    record_staff_action(
+        tg_user,
+        action_category='timeout',
+        action_type='Timeout',
+        target_id=target_uid,
+        duration=duration_str,
+        details=f"{reason} (Cleared {cleared} queued)"
+    )
+
     notify_user(
         target_uid,
         f"📢 <b>Timeout Notice</b>\n"
@@ -1668,6 +1843,14 @@ def api_lift_timeout(tg_user, target_id: int):
     del timeouts[target_id]
     save_timeouts(timeouts)
 
+    record_staff_action(
+        tg_user,
+        action_category='timeout',
+        action_type='Remove Timeout',
+        target_id=target_id,
+        details='Timeout lifted early via dashboard'
+    )
+
     notify_user(
         target_id,
         "✅ <b>Timeout Lifted</b>\nYour timeout has been removed early by staff. You may post again.",
@@ -1686,18 +1869,20 @@ def api_list_bans(tg_user):
 
     owner_view = is_owner_role(role)
     banned = load_banned_users()
+    fetch_budget = [12]
+
     with get_db() as conn:
         dir_map = get_directory_map(conn) if owner_view else {}
 
-    items = []
-    for uid, reason in sorted(banned.items()):
-        info = dir_map.get(uid, {}) if owner_view else {}
-        items.append({
-            'user_id': uid,
-            'user_name': info.get('user_name') if owner_view else None,
-            'username': info.get('username') if owner_view else None,
-            'reason': reason
-        })
+        items = []
+        for uid, reason in sorted(banned.items()):
+            info = resolve_user_identity(conn, uid, dir_map, fetch_budget) if owner_view else {}
+            items.append({
+                'user_id': uid,
+                'user_name': (info.get('user_name') or '') if owner_view else None,
+                'username': (info.get('username') or '') if owner_view else None,
+                'reason': reason
+            })
     return jsonify({'bans': items})
 
 
@@ -1721,6 +1906,14 @@ def api_ban_user(tg_user):
     banned[target_uid] = reason
     save_banned_users(banned)
     cleared = clear_user_pending_queues(target_uid)
+
+    record_staff_action(
+        tg_user,
+        action_category='ban',
+        action_type='Ban',
+        target_id=target_uid,
+        details=f"{reason} (Cleared {cleared} queued)"
+    )
 
     notify_user(
         target_uid,
@@ -1747,6 +1940,14 @@ def api_unban_user(tg_user, target_id: int):
 
     del banned[target_id]
     save_banned_users(banned)
+
+    record_staff_action(
+        tg_user,
+        action_category='ban',
+        action_type='Unban',
+        target_id=target_id,
+        details='Ban lifted via dashboard'
+    )
 
     notify_user(
         target_id,
@@ -1777,6 +1978,13 @@ def api_add_word(tg_user):
     words = load_banned_words()
     words.add(word)
     save_banned_words(words)
+
+    record_staff_action(
+        tg_user,
+        action_category='word',
+        action_type='Add Banned Word',
+        details=f"Added banned word: {word}"
+    )
     return jsonify({'ok': True, 'words': sorted(words)})
 
 
@@ -1792,6 +2000,13 @@ def api_remove_word(tg_user):
     words = load_banned_words()
     words.discard(word)
     save_banned_words(words)
+
+    record_staff_action(
+        tg_user,
+        action_category='word',
+        action_type='Remove Banned Word',
+        details=f"Removed banned word: {word}"
+    )
     return jsonify({'ok': True, 'words': sorted(words)})
 
 
@@ -1807,6 +2022,7 @@ def api_list_subscribers(tg_user):
 
     now = time.time()
     subs_by_uid: Dict[int, Dict[str, Any]] = {}
+    fetch_budget = [12]
 
     with get_db() as conn:
         dir_map = get_directory_map(conn)
@@ -1818,12 +2034,20 @@ def api_list_subscribers(tg_user):
             if t_code == 'partner':
                 t_code = 'p'
             t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
-            d_info = dir_map.get(uid, {})
+            d_info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
+            u_name = row['user_name'] or d_info.get('user_name') or ''
+            u_handle = row['username'] or d_info.get('username') or ''
+            if (u_name and not row['user_name']) or (u_handle and not row['username']):
+                conn.execute(
+                    "UPDATE subscriptions SET user_name = ?, username = ? WHERE user_id = ?",
+                    (u_name, u_handle, uid)
+                )
+                conn.commit()
             rem_sec = max(0.0, float(row['expiry']) - now)
             subs_by_uid[uid] = {
                 'user_id': uid,
-                'user_name': row['user_name'] or d_info.get('user_name') or f"User {uid}",
-                'username': row['username'] or d_info.get('username') or '',
+                'user_name': u_name,
+                'username': u_handle,
                 'tier': t_code,
                 'tier_name': t_meta['name'],
                 'tier_code': t_meta['code'],
@@ -1863,11 +2087,11 @@ def api_list_subscribers(tg_user):
 
                         if uid not in subs_by_uid or exp > subs_by_uid[uid]['expiry']:
                             t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
-                            d_info = dir_map.get(uid, {})
+                            d_info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
                             rem_sec = max(0.0, exp - now)
                             subs_by_uid[uid] = {
                                 'user_id': uid,
-                                'user_name': d_info.get('user_name') or f"User {uid}",
+                                'user_name': d_info.get('user_name') or '',
                                 'username': d_info.get('username') or '',
                                 'tier': t_code,
                                 'tier_name': t_meta['name'],
@@ -1914,9 +2138,10 @@ def api_grant_subscriber(tg_user):
 
     sync_active_subscriptions_txt(target_uid, tier_code, expiry)
     with get_db() as conn:
-        row = conn.execute("SELECT user_name, username FROM user_directory WHERE user_id = ?", (target_uid,)).fetchone()
-        u_name = row['user_name'] if row else ''
-        u_handle = row['username'] if row else ''
+        dir_map = get_directory_map(conn)
+        info = resolve_user_identity(conn, target_uid, dir_map, [1])
+        u_name = info.get('user_name') or ''
+        u_handle = info.get('username') or ''
         conn.execute(
             "INSERT INTO subscriptions (user_id, user_name, username, tier, method, duration_days, started_at, expiry) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
@@ -1928,6 +2153,15 @@ def api_grant_subscriber(tg_user):
             (target_uid, u_name, u_handle, tier_code, method, days, now, expiry)
         )
         conn.commit()
+
+    record_staff_action(
+        tg_user,
+        action_category='subscription',
+        action_type='Grant Subscription',
+        target_id=target_uid,
+        duration=f"{days} days",
+        details=f"Granted {t_meta['name']} ({method})"
+    )
 
     if tier_code == 'p':
         notify_user(
@@ -1964,9 +2198,10 @@ def api_extend_subscriber(tg_user, target_id: int):
     now = time.time()
     with get_db() as conn:
         row = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (target_id,)).fetchone()
-        dir_row = conn.execute("SELECT user_name, username FROM user_directory WHERE user_id = ?", (target_id,)).fetchone()
-        u_name = (row['user_name'] if row and row['user_name'] else (dir_row['user_name'] if dir_row else ''))
-        u_handle = (row['username'] if row and row['username'] else (dir_row['username'] if dir_row else ''))
+        dir_map = get_directory_map(conn)
+        info = resolve_user_identity(conn, target_id, dir_map, [1])
+        u_name = (row['user_name'] if row and row['user_name'] else (info.get('user_name') or ''))
+        u_handle = (row['username'] if row and row['username'] else (info.get('username') or ''))
 
         tier_code = None
         method = 'Legacy'
@@ -1981,7 +2216,6 @@ def api_extend_subscriber(tg_user, target_id: int):
             cur_duration = int(row['duration_days'])
             cur_expiry = float(row['expiry'])
         else:
-            # Check legacy txt file
             sub_txt_path = os.path.join(SCRIPT_DIR, 'active_subscriptions.txt')
             if os.path.exists(sub_txt_path):
                 with open(sub_txt_path, 'r', encoding='utf-8') as f:
@@ -2015,6 +2249,15 @@ def api_extend_subscriber(tg_user, target_id: int):
     t_meta = TIER_META.get(tier_code, {'name': tier_code.upper(), 'code': tier_code.upper()})
     expiry_str = datetime.datetime.fromtimestamp(new_expiry, TIMEZONE).strftime('%Y-%m-%d %I:%M %p')
 
+    record_staff_action(
+        tg_user,
+        action_category='subscription',
+        action_type='Extend Subscription',
+        target_id=target_id,
+        duration=f"+{add_days} days",
+        details=f"Extended {t_meta['name']} by {add_days} days"
+    )
+
     notify_user(
         target_id,
         f"➕ <b>Subscription Extended!</b>\nYour <b>{t_meta['name']} ({t_meta['code']})</b> access has been extended by <b>{add_days} days</b>.\n"
@@ -2039,6 +2282,14 @@ def api_revoke_subscriber(tg_user, target_id: int):
         conn.execute("DELETE FROM subscriptions WHERE user_id = ?", (target_id,))
         conn.commit()
 
+    record_staff_action(
+        tg_user,
+        action_category='subscription',
+        action_type='Revoke Subscription',
+        target_id=target_id,
+        details=reason
+    )
+
     notify_user(
         target_id,
         f"⚠️ <b>Subscription Revoked</b>\nYour subscription has been revoked by the Developer.\n<b>Reason:</b> {html.escape(reason)}",
@@ -2059,17 +2310,18 @@ def api_list_watchlist(tg_user):
         return jsonify({'error': 'Owner only.'}), 403
 
     watched = sorted(load_id_file('watched_users.txt'))
+    fetch_budget = [12]
     with get_db() as conn:
         dir_map = get_directory_map(conn)
 
-    items = []
-    for uid in watched:
-        info = dir_map.get(uid, {})
-        items.append({
-            'user_id': uid,
-            'user_name': info.get('user_name') or f"User {uid}",
-            'username': info.get('username') or ''
-        })
+        items = []
+        for uid in watched:
+            info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
+            items.append({
+                'user_id': uid,
+                'user_name': info.get('user_name') or '',
+                'username': info.get('username') or ''
+            })
     return jsonify({'watchlist': items})
 
 
@@ -2096,7 +2348,7 @@ def api_unwatch_user(tg_user, target_id: int):
 
 
 # ==========================================
-# OWNER-ONLY: TEAM & MODERATOR NAME MANAGEMENT
+# OWNER-ONLY: TEAM PROFILES & STAFF ACTIONS AUDIT
 # ==========================================
 
 @app.route('/api/manager/staff', methods=['GET'])
@@ -2106,11 +2358,13 @@ def api_list_staff(tg_user):
         return jsonify({'error': 'Owner only.'}), 403
 
     staff_list: List[Dict[str, Any]] = []
+    fetch_budget = [12]
     with get_db() as conn:
         dir_map = get_directory_map(conn)
 
         # Owner first
         owner_prof = get_staff_profile(conn, OWNER_ID, 'owner')
+        owner_info = resolve_user_identity(conn, OWNER_ID, dir_map, fetch_budget)
         owner_open = conn.execute(
             "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
             (OWNER_ID,)
@@ -2118,8 +2372,8 @@ def api_list_staff(tg_user):
         staff_list.append({
             'user_id': OWNER_ID,
             'role': 'owner',
-            'real_name': dir_map.get(OWNER_ID, {}).get('user_name') or '',
-            'username': dir_map.get(OWNER_ID, {}).get('username') or '',
+            'real_name': owner_info.get('user_name') or '',
+            'username': owner_info.get('username') or '',
             'display_name': owner_prof['display_name'],
             'is_available': bool(owner_prof['is_available']),
             'open_tickets': owner_open
@@ -2128,6 +2382,7 @@ def api_list_staff(tg_user):
         # Admins
         for uid in sorted(get_admins_only()):
             prof = get_staff_profile(conn, uid, 'admin')
+            info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
             open_cnt = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
                 (uid,)
@@ -2135,8 +2390,8 @@ def api_list_staff(tg_user):
             staff_list.append({
                 'user_id': uid,
                 'role': 'admin',
-                'real_name': dir_map.get(uid, {}).get('user_name') or '',
-                'username': dir_map.get(uid, {}).get('username') or '',
+                'real_name': info.get('user_name') or '',
+                'username': info.get('username') or '',
                 'display_name': prof['display_name'],
                 'is_available': bool(prof['is_available']),
                 'open_tickets': open_cnt
@@ -2145,6 +2400,7 @@ def api_list_staff(tg_user):
         # Moderators
         for uid in sorted(get_moderators_only()):
             prof = get_staff_profile(conn, uid, 'moderator')
+            info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
             open_cnt = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
                 (uid,)
@@ -2152,8 +2408,8 @@ def api_list_staff(tg_user):
             staff_list.append({
                 'user_id': uid,
                 'role': 'moderator',
-                'real_name': dir_map.get(uid, {}).get('user_name') or '',
-                'username': dir_map.get(uid, {}).get('username') or '',
+                'real_name': info.get('user_name') or '',
+                'username': info.get('username') or '',
                 'display_name': prof['display_name'],
                 'is_available': bool(prof['is_available']),
                 'open_tickets': open_cnt
@@ -2187,6 +2443,95 @@ def api_update_staff(tg_user, target_id: int):
         conn.commit()
 
     return jsonify({'ok': True, 'user_id': target_id, 'display_name': display_name, 'is_available': bool(is_avail)})
+
+
+@app.route('/api/owner/staff_actions', methods=['GET'])
+@require_telegram_auth
+def api_list_staff_actions(tg_user):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    actor_filter = (request.args.get('actor_id') or 'all').strip()
+    category = (request.args.get('category') or 'all').strip().lower()
+    search = (request.args.get('q') or '').strip().lower()
+    limit = min(max(int(request.args.get('limit', '80')), 1), 200)
+
+    sql = "SELECT * FROM staff_actions WHERE 1=1"
+    params: List[Any] = []
+
+    if actor_filter != 'all' and actor_filter.isdigit():
+        sql += " AND actor_id = ?"
+        params.append(int(actor_filter))
+
+    if category == 'deletion':
+        sql += " AND action_category IN ('deletion', 'combo')"
+    elif category == 'timeout':
+        sql += " AND action_category IN ('timeout', 'combo')"
+    elif category == 'ban':
+        sql += " AND action_category = 'ban'"
+    elif category == 'ticket':
+        sql += " AND action_category = 'ticket'"
+    elif category == 'other':
+        sql += " AND action_category IN ('subscription', 'word', 'role', 'other')"
+
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit * 2 if search else limit)
+
+    fetch_budget = [10]
+    with get_db() as conn:
+        dir_map = get_directory_map(conn)
+        rows = conn.execute(sql, params).fetchall()
+
+        actions = []
+        for r in rows:
+            a_id = int(r['actor_id'])
+            a_role = r['actor_role'] or get_user_role(a_id)
+            a_prof = get_staff_profile(conn, a_id, a_role)
+            a_info = resolve_user_identity(conn, a_id, dir_map, fetch_budget) if a_id > 0 else {'user_name': '', 'username': ''}
+            actor_real_name = r['actor_name'] or a_info.get('user_name') or ''
+            actor_username = r['actor_username'] or a_info.get('username') or ''
+
+            t_id = int(r['target_id']) if r['target_id'] is not None else None
+            target_name = ''
+            target_username = ''
+            if t_id is not None:
+                t_info = resolve_user_identity(conn, t_id, dir_map, fetch_budget)
+                target_name = r['target_name'] or t_info.get('user_name') or ''
+                target_username = r['target_username'] or t_info.get('username') or ''
+
+            entry = {
+                'id': r['id'],
+                'actor_id': a_id,
+                'actor_display_name': a_prof['display_name'] if a_id > 0 else 'System',
+                'actor_name': actor_real_name,
+                'actor_username': actor_username,
+                'actor_role': a_role,
+                'action_category': r['action_category'],
+                'action_type': r['action_type'],
+                'target_id': t_id,
+                'target_name': target_name,
+                'target_username': target_username,
+                'channel_type': r['channel_type'],
+                'duration': r['duration'],
+                'details': r['details'] or '',
+                'source': r['source'] or 'dashboard',
+                'created_at': r['created_at']
+            }
+
+            if search:
+                haystack = (
+                    f"{a_id} {entry['actor_display_name']} {actor_real_name} {actor_username} "
+                    f"{t_id or ''} {target_name} {target_username} "
+                    f"{entry['action_type']} {entry['details']} {entry['source']}"
+                ).lower()
+                if search not in haystack:
+                    continue
+
+            actions.append(entry)
+            if len(actions) >= limit:
+                break
+
+    return jsonify({'actions': actions})
 
 
 if __name__ == '__main__':
