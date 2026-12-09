@@ -1,0 +1,1776 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Tapah Dashboard & Tickets</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      --bg: var(--tg-theme-bg-color, #0f1419);
+      --secondary-bg: var(--tg-theme-secondary-bg-color, #1a212a);
+      --text: var(--tg-theme-text-color, #f1f5f9);
+      --hint: var(--tg-theme-hint-color, #94a3b8);
+      --btn: var(--tg-theme-button-color, #2563eb);
+      --btn-text: var(--tg-theme-button-text-color, #ffffff);
+      --border: rgba(148, 163, 184, 0.18);
+      --amber-bg: rgba(245, 158, 11, 0.16);
+      --amber-border: rgba(245, 158, 11, 0.55);
+      --partner-bg: rgba(16, 185, 129, 0.14);
+      --partner-border: rgba(16, 185, 129, 0.5);
+      --danger-bg: rgba(239, 68, 68, 0.14);
+      --danger-border: rgba(239, 68, 68, 0.45);
+      --danger: #ef4444;
+      --success: #10b981;
+      --warn: #f59e0b;
+      --purple: #a855f7;
+    }
+
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 14px; line-height: 1.45;
+    }
+
+    #app { display: flex; flex-direction: column; height: 100%; }
+
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 11px 14px; background: var(--secondary-bg);
+      border-bottom: 1px solid var(--border); gap: 8px; flex-shrink: 0;
+    }
+    .topbar-title { font-weight: 700; font-size: 15.5px; display: flex; align-items: center; gap: 7px; }
+    .role-pill {
+      font-size: 10.5px; font-weight: 700; padding: 2.5px 8px; border-radius: 999px;
+      text-transform: uppercase; letter-spacing: 0.4px;
+      background: rgba(37, 99, 235, 0.2); color: #60a5fa;
+    }
+    .role-pill.owner { background: rgba(245, 158, 11, 0.22); color: #fbbf24; }
+    .role-pill.admin { background: rgba(168, 85, 247, 0.22); color: #c084fc; }
+    .role-pill.moderator { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+
+    .duty-btn {
+      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+      padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      cursor: pointer; display: flex; align-items: center; gap: 5px; white-space: nowrap;
+    }
+
+    .tabs {
+      display: flex; background: var(--secondary-bg);
+      border-bottom: 1px solid var(--border); flex-shrink: 0;
+      overflow-x: auto; scrollbar-width: none;
+    }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab {
+      flex: 1 0 auto; text-align: center; padding: 10px 12px; font-weight: 600;
+      color: var(--hint); cursor: pointer; border-bottom: 2px solid transparent;
+      font-size: 13px; white-space: nowrap;
+    }
+    .tab.active { color: var(--btn); border-bottom-color: var(--btn); }
+
+    .subtabs {
+      display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap;
+    }
+
+    .content { flex: 1; overflow-y: auto; padding: 12px 14px; }
+
+    .card {
+      background: var(--secondary-bg); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px; margin-bottom: 10px;
+    }
+    .card.partner-card {
+      border-color: var(--partner-border);
+      background: linear-gradient(180deg, var(--partner-bg), var(--secondary-bg) 55%);
+    }
+    .card.watched-card {
+      border-color: var(--amber-border);
+    }
+    .ticket-card { cursor: pointer; transition: opacity 0.15s; }
+    .ticket-card:active { opacity: 0.75; }
+
+    .row-between { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .row-wrap { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .ticket-subject { font-weight: 700; font-size: 14px; margin: 4px 0; word-break: break-word; }
+    .ticket-meta { font-size: 12px; color: var(--hint); word-break: break-word; }
+    .ticket-preview { font-size: 12.5px; color: var(--hint); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .log-body {
+      margin: 8px 0; padding: 9px 10px; border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--border);
+      white-space: pre-wrap; word-break: break-word; font-size: 13.5px;
+    }
+    .log-photo {
+      max-width: 100%; max-height: 260px; border-radius: 8px;
+      margin-top: 8px; display: block; cursor: pointer;
+    }
+
+    .badge {
+      font-size: 10.5px; font-weight: 700; padding: 2.5px 8px; border-radius: 999px;
+      text-transform: uppercase; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px;
+    }
+    .badge.open { background: rgba(59, 130, 246, 0.2); color: #60a5fa; }
+    .badge.assigned { background: rgba(16, 185, 129, 0.2); color: #34d399; }
+    .badge.escalated { background: rgba(245, 158, 11, 0.22); color: #fbbf24; }
+    .badge.closed { background: rgba(148, 163, 184, 0.2); color: var(--hint); }
+    .badge.partner { background: rgba(16, 185, 129, 0.22); color: #34d399; }
+    .badge.watched { background: rgba(245, 158, 11, 0.24); color: #fbbf24; }
+    .badge.danger { background: rgba(239, 68, 68, 0.22); color: #f87171; }
+    .badge.stars { background: rgba(59, 130, 246, 0.22); color: #60a5fa; }
+    .badge.gift { background: rgba(168, 85, 247, 0.22); color: #c084fc; }
+    .badge.legacy { background: rgba(148, 163, 184, 0.2); color: var(--hint); }
+
+    .handled-stamp {
+      margin-top: 8px; padding: 7px 10px; border-radius: 8px;
+      background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #34d399; font-size: 12px; font-weight: 600;
+    }
+    .partner-stamp {
+      margin-top: 8px; padding: 7px 10px; border-radius: 8px;
+      background: var(--partner-bg); border: 1px solid var(--partner-border);
+      color: #34d399; font-size: 12px; font-weight: 600;
+    }
+
+    .restriction-box {
+      margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+      background: var(--danger-bg); border: 1px solid var(--danger-border);
+      font-size: 12px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .restriction-box.warn {
+      background: var(--amber-bg); border-color: var(--amber-border);
+    }
+
+    .filter-bar { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+    .chip {
+      padding: 6px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--secondary-bg); color: var(--hint);
+      cursor: pointer;
+    }
+    .chip.active { background: var(--btn); color: var(--btn-text); border-color: var(--btn); }
+
+    .word-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+      background: var(--bg); border: 1px solid var(--border); margin: 3px;
+    }
+    .word-chip button {
+      background: none; border: none; color: var(--danger);
+      font-weight: 700; cursor: pointer; padding: 0 2px; font-size: 13px;
+    }
+
+    input[type="text"], input[type="number"], textarea, select {
+      width: 100%; background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 9px 11px; font-size: 14px; font-family: inherit;
+      outline: none;
+    }
+    input[type="text"]:focus, input[type="number"]:focus, textarea:focus, select:focus { border-color: var(--btn); }
+    textarea { resize: vertical; min-height: 85px; }
+
+    label { display: block; font-size: 12px; font-weight: 600; color: var(--hint); margin: 9px 0 4px; }
+
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+
+    .btn {
+      border: none; border-radius: 10px; padding: 10px 14px; font-size: 13.5px;
+      font-weight: 600; cursor: pointer; background: var(--btn); color: var(--btn-text);
+      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    }
+    .btn.full { width: 100%; }
+    .btn.secondary { background: var(--bg); color: var(--text); border: 1px solid var(--border); }
+    .btn.warn { background: var(--warn); color: #111827; }
+    .btn.danger { background: var(--danger); color: #ffffff; }
+    .btn.success { background: var(--success); color: #ffffff; }
+    .btn.sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+    /* Chat View */
+    .chat-shell { display: flex; flex-direction: column; height: 100%; }
+    .chat-header {
+      padding: 10px 14px; background: var(--secondary-bg);
+      border-bottom: 1px solid var(--border); flex-shrink: 0;
+    }
+    .chat-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+    .messages-list {
+      flex: 1; overflow-y: auto; padding: 12px 14px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .msg-wrap { display: flex; flex-direction: column; max-width: 86%; }
+    .msg-wrap.me { align-self: flex-end; align-items: flex-end; }
+    .msg-wrap.other { align-self: flex-start; align-items: flex-start; }
+    .msg-wrap.system { align-self: center; align-items: center; max-width: 95%; }
+
+    .msg-sender { font-size: 11px; color: var(--hint); margin-bottom: 3px; padding: 0 4px; }
+    .msg-bubble {
+      padding: 9px 12px; border-radius: 14px; word-break: break-word; white-space: pre-wrap;
+      background: var(--secondary-bg); border: 1px solid var(--border);
+    }
+    .msg-wrap.me .msg-bubble { background: var(--btn); color: var(--btn-text); border-color: transparent; }
+    .msg-wrap.internal .msg-bubble {
+      background: var(--amber-bg); color: var(--text); border: 1px solid var(--amber-border);
+    }
+    .msg-wrap.system .msg-bubble {
+      background: transparent; border: none; color: var(--hint);
+      font-size: 12px; text-align: center; padding: 2px 8px;
+    }
+    .msg-time { font-size: 10px; color: var(--hint); margin-top: 3px; padding: 0 4px; }
+
+    .msg-img {
+      max-width: 100%; max-height: 240px; border-radius: 8px; margin-top: 6px;
+      display: block; cursor: pointer;
+    }
+    .msg-video { max-width: 100%; max-height: 240px; border-radius: 8px; margin-top: 6px; }
+    .msg-file-link {
+      display: inline-flex; align-items: center; gap: 6px; margin-top: 6px;
+      padding: 6px 10px; border-radius: 8px; background: rgba(0,0,0,0.2);
+      color: inherit; text-decoration: none; font-size: 12.5px; font-weight: 600;
+    }
+
+    .composer {
+      background: var(--secondary-bg); border-top: 1px solid var(--border);
+      padding: 8px 12px; flex-shrink: 0;
+    }
+    .composer-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; gap: 8px; }
+    .composer-row { display: flex; align-items: flex-end; gap: 8px; }
+    .composer-row textarea { min-height: 40px; max-height: 110px; padding: 9px 10px; }
+
+    .internal-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #fbbf24; cursor: pointer; }
+    .file-pill { font-size: 11.5px; color: #60a5fa; display: flex; align-items: center; gap: 6px; }
+    .file-pill button { background: none; border: none; color: var(--danger); cursor: pointer; font-weight: 700; }
+
+    .locked-banner {
+      padding: 12px; text-align: center; font-size: 13px; color: var(--hint);
+      background: var(--secondary-bg); border-top: 1px solid var(--border);
+    }
+
+    .empty-state { text-align: center; color: var(--hint); padding: 32px 16px; }
+
+    .toast {
+      position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%);
+      background: #1e293b; color: #fff; padding: 8px 14px; border-radius: 999px;
+      font-size: 12.5px; font-weight: 600; box-shadow: 0 6px 20px rgba(0,0,0,0.4);
+      z-index: 1200; display: none; max-width: 90%; text-align: center;
+    }
+
+    .lightbox {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.92); z-index: 1100;
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    .lightbox img { max-width: 100%; max-height: 100%; border-radius: 8px; }
+
+    /* Custom Mobile-Safe Modal */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.7); z-index: 1050;
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal-box {
+      width: 100%; max-width: 360px; background: var(--secondary-bg);
+      border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    }
+    .modal-title { font-weight: 700; font-size: 15px; margin-bottom: 6px; }
+    .modal-desc { font-size: 13px; color: var(--hint); margin-bottom: 12px; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+    .section-heading { font-weight: 700; font-size: 13.5px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+    .stat-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; font-size: 12px; color: var(--hint); }
+    .stat-cell { background: var(--bg); padding: 6px 8px; border-radius: 8px; border: 1px solid var(--border); }
+    .stat-cell b { display: block; color: var(--text); font-size: 12.5px; margin-top: 2px; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div id="authError" class="empty-state hidden"></div>
+
+    <!-- MAIN DASHBOARD SHELL -->
+    <div id="mainShell" class="hidden" style="display:flex; flex-direction:column; height:100%;">
+      <div class="topbar">
+        <div class="topbar-title">
+          <span id="appBrand">🎫 Support Desk</span>
+          <span id="rolePill" class="role-pill">USER</span>
+        </div>
+        <button id="dutyBtn" class="duty-btn hidden" onclick="toggleMyDuty()"></button>
+      </div>
+
+      <div id="tabsBar" class="tabs"></div>
+
+      <!-- TAB 1: TICKETS -->
+      <div id="viewTickets" class="content">
+        <div id="ticketControls" class="hidden" style="margin-bottom:10px;">
+          <input type="text" id="ticketSearchInput" placeholder="Search #ID, subject, user, staff..." oninput="debouncedLoadTickets()" style="margin-bottom:8px;" />
+          <div class="filter-bar" id="ticketFilterChips">
+            <button class="chip active" data-status="all" onclick="setTicketFilter('all', this)">All</button>
+            <button class="chip" data-status="active" onclick="setTicketFilter('active', this)">Active</button>
+            <button class="chip" data-status="escalated" onclick="setTicketFilter('escalated', this)">Escalated</button>
+            <button class="chip" data-status="closed" onclick="setTicketFilter('closed', this)">Closed</button>
+          </div>
+        </div>
+        <div id="ticketsContainer"></div>
+      </div>
+
+      <!-- TAB 2: NEW TICKET -->
+      <div id="viewNewTicket" class="content hidden">
+        <div class="card">
+          <div style="font-weight:700; margin-bottom:6px;">Your Telegram Account (Auto-Filled)</div>
+          <div id="autoFillInfo" class="ticket-meta"></div>
+        </div>
+
+        <div class="card">
+          <label for="newCategory">Category</label>
+          <select id="newCategory"></select>
+
+          <label for="newSubject">Subject</label>
+          <input type="text" id="newSubject" maxlength="120" placeholder="Short summary of your issue or idea" />
+
+          <label for="newBody">Details</label>
+          <textarea id="newBody" maxlength="3000" placeholder="Explain your issue or improvement suggestion..."></textarea>
+
+          <label for="newMedia">Attachment (Optional, max 5 MB)</label>
+          <input type="file" id="newMedia" accept="image/*,video/mp4,video/quicktime,application/pdf" style="color:var(--hint); font-size:12.5px;" />
+
+          <button id="submitTicketBtn" class="btn full" style="margin-top:14px;" onclick="createTicket()">Submit Ticket</button>
+        </div>
+      </div>
+
+      <!-- TAB 3: SEPARATE POST LOGS (STAFF) -->
+      <div id="viewLogs" class="content hidden">
+        <div class="row-between" style="margin-bottom:8px;">
+          <div class="subtabs" style="margin-bottom:0;">
+            <button class="chip active" id="logTabMain" onclick="switchLogChannel('main')">✏️ Main Channel</button>
+            <button class="chip" id="logTabMarket" onclick="switchLogChannel('market')">🛒 Marketplace</button>
+          </div>
+          <button class="btn secondary sm" onclick="loadLogs()">🔄 Refresh</button>
+        </div>
+        <input type="text" id="logSearchInput" placeholder="Search User ID, message ID, or text..." oninput="debouncedLoadLogs()" style="margin-bottom:10px;" />
+        <div id="logsContainer"></div>
+      </div>
+
+      <!-- TAB 4: MODERATION (TIMEOUTS, BANS, BANNED WORDS, WATCHLIST) -->
+      <div id="viewMod" class="content hidden">
+        <div id="modSubtabs" class="subtabs"></div>
+
+        <!-- SUB: TIMEOUTS -->
+        <div id="modPaneTimeouts">
+          <div class="card">
+            <div class="section-heading">⏱️ Apply Timeout</div>
+            <div class="grid-2">
+              <div>
+                <label style="margin-top:2px;">User ID</label>
+                <input type="number" id="toUserId" placeholder="123456789" />
+              </div>
+              <div>
+                <label style="margin-top:2px;">Minutes (1w = 10080)</label>
+                <input type="number" id="toMinutes" value="10080" />
+              </div>
+            </div>
+            <label>Reason</label>
+            <input type="text" id="toReason" placeholder="e.g. Posted ad in Confession channel" />
+            <button class="btn warn full" style="margin-top:10px;" onclick="submitTimeout()">Apply Timeout</button>
+          </div>
+          <div class="section-heading" style="margin-top:12px;">
+            <span>Active Timeouts</span>
+            <button class="btn secondary sm" onclick="loadTimeouts()">🔄 Refresh</button>
+          </div>
+          <div id="timeoutsList"></div>
+        </div>
+
+        <!-- SUB: BANS (ADMIN & OWNER) -->
+        <div id="modPaneBans" class="hidden">
+          <div class="card">
+            <div class="section-heading">🚫 Permanently Ban User</div>
+            <label style="margin-top:2px;">User ID</label>
+            <input type="number" id="banUserId" placeholder="123456789" />
+            <label>Reason</label>
+            <input type="text" id="banReason" placeholder="Reason for permanent ban" />
+            <button class="btn danger full" style="margin-top:10px;" onclick="submitBan()">Ban User</button>
+          </div>
+          <div class="section-heading" style="margin-top:12px;">
+            <span>Banned Users</span>
+            <button class="btn secondary sm" onclick="loadBans()">🔄 Refresh</button>
+          </div>
+          <div id="bansList"></div>
+        </div>
+
+        <!-- SUB: BANNED WORDS (ADMIN & OWNER) -->
+        <div id="modPaneWords" class="hidden">
+          <div class="card">
+            <div class="section-heading">🤬 Add Banned Word</div>
+            <div style="display:flex; gap:8px;">
+              <input type="text" id="newWordInput" placeholder="Enter word or phrase..." />
+              <button class="btn" onclick="addBannedWord()">Add</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="section-heading">
+              <span>Current Banned Words</span>
+              <button class="btn secondary sm" onclick="loadBannedWords()">🔄 Refresh</button>
+            </div>
+            <div id="wordsList" style="margin-top:6px;"></div>
+          </div>
+        </div>
+
+        <!-- SUB: SILENT WATCHLIST (OWNER ONLY) -->
+        <div id="modPaneWatch" class="hidden">
+          <div class="card">
+            <div class="section-heading">👁️ Add to Silent Watchlist</div>
+            <div class="ticket-meta" style="margin-bottom:8px;">Watched users are never notified. Their posts highlight in your logs and alert your Telegram DM.</div>
+            <div style="display:flex; gap:8px;">
+              <input type="number" id="watchUserId" placeholder="User ID" />
+              <button class="btn warn" onclick="addWatchUser()">Watch</button>
+            </div>
+          </div>
+          <div class="section-heading" style="margin-top:12px;">
+            <span>Watched Users</span>
+            <button class="btn secondary sm" onclick="loadWatchlist()">🔄 Refresh</button>
+          </div>
+          <div id="watchlistContainer"></div>
+        </div>
+      </div>
+
+      <!-- TAB 5: ACTIVE SUBSCRIBERS (OWNER ONLY) -->
+      <div id="viewSubs" class="content hidden">
+        <div class="card">
+          <div class="section-heading">🎁 Grant Subscription / Assign Partner</div>
+          <div class="grid-2">
+            <div>
+              <label style="margin-top:2px;">User ID</label>
+              <input type="number" id="subUserId" placeholder="123456789" />
+            </div>
+            <div>
+              <label style="margin-top:2px;">Duration (Days)</label>
+              <input type="number" id="subDays" value="30" />
+            </div>
+          </div>
+          <label>Tier</label>
+          <select id="subTier">
+            <option value="p">🤝 Partner (P) — Main Ads, Unlimited Media</option>
+            <option value="s">👑 Sultan (S)</option>
+            <option value="a">🥇 Along (A)</option>
+            <option value="b+">👔 Bos (B+)</option>
+            <option value="c+">🏫 Club (C+)</option>
+            <option value="c">🛍️ Cepat Kaya (C)</option>
+          </select>
+          <button class="btn success full" style="margin-top:10px;" onclick="grantSubscriber()">Grant Access</button>
+        </div>
+
+        <div class="section-heading" style="margin-top:12px;">
+          <span id="subsCountLabel">Active Subscribers</span>
+          <button class="btn secondary sm" onclick="loadSubscribers()">🔄 Refresh</button>
+        </div>
+        <div id="subsContainer"></div>
+      </div>
+
+      <!-- TAB 6: TEAM & MOD DISPLAY NAMES (OWNER ONLY) -->
+      <div id="viewTeam" class="content hidden">
+        <div class="card" style="font-size:12.5px; color:var(--hint);">
+          Manage how staff members appear inside ticket chats and their auto-assignment availability. Staff roles sync automatically from <code>admins.txt</code> and <code>moderators.txt</code>.
+        </div>
+        <div id="staffContainer"></div>
+      </div>
+    </div>
+
+    <!-- TICKET CHAT SHELL -->
+    <div id="chatShell" class="chat-shell hidden">
+      <div class="chat-header">
+        <div class="row-between">
+          <button class="btn secondary sm" onclick="closeChatView()">← Back</button>
+          <span id="chatStatusBadge" class="badge"></span>
+        </div>
+        <div id="chatTitle" class="ticket-subject" style="margin-top:8px;"></div>
+        <div id="chatMeta" class="ticket-meta"></div>
+        <div id="chatRestrictionArea"></div>
+        <div id="chatActions" class="chat-actions"></div>
+      </div>
+
+      <div id="messagesList" class="messages-list"></div>
+
+      <div id="chatLockedBanner" class="locked-banner hidden"></div>
+
+      <div id="chatComposer" class="composer hidden">
+        <div class="composer-top">
+          <label id="internalToggleWrap" class="internal-toggle hidden" style="margin:0;">
+            <input type="checkbox" id="internalCheckbox" />
+            🔒 Internal Note (Staff Only)
+          </label>
+          <div id="chatFilePreview" class="file-pill hidden">
+            <span id="chatFileName"></span>
+            <button onclick="clearChatFile()">✕</button>
+          </div>
+        </div>
+        <div class="composer-row">
+          <input type="file" id="chatMediaInput" class="hidden" accept="image/*,video/mp4,video/quicktime,application/pdf" onchange="onChatFileChange()" />
+          <button class="btn secondary sm" style="height:40px;" onclick="document.getElementById('chatMediaInput').click()">📎</button>
+          <textarea id="chatInput" rows="1" placeholder="Type your reply..."></textarea>
+          <button id="sendMsgBtn" class="btn sm" style="height:40px; padding:0 14px;" onclick="sendMessage()">Send</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TOAST, LIGHTBOX & CUSTOM MODAL -->
+  <div id="toast" class="toast"></div>
+  <div id="lightbox" class="lightbox" onclick="this.style.display='none'">
+    <img id="lightboxImg" src="" alt="Preview" />
+  </div>
+  <div id="modalBackdrop" class="modal-backdrop">
+    <div class="modal-box">
+      <div id="modalTitle" class="modal-title"></div>
+      <div id="modalDesc" class="modal-desc"></div>
+      <div id="modalInputWrap" class="hidden">
+        <input type="text" id="modalInput" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary sm" onclick="closeModal(null)">Cancel</button>
+        <button id="modalConfirmBtn" class="btn sm" onclick="confirmModal()">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const INIT_DATA = tg ? tg.initData : '';
+    let ME = null;
+    let PERMS = {};
+    let MY_STAFF_PROFILE = null;
+    let CURRENT_TAB = 'tickets';
+    let TICKET_FILTER = 'all';
+    let LOG_CHANNEL = 'main';
+    let MOD_SUBTAB = 'timeouts';
+    let ACTIVE_TICKET_ID = null;
+    let LAST_MSG_ID = 0;
+    let POLL_TIMER = null;
+    let TICKET_SEARCH_TIMER = null;
+    let LOG_SEARCH_TIMER = null;
+    let MODAL_RESOLVE = null;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = 'none'; }, 3000);
+    }
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function formatTime(ts) {
+      if (!ts) return '—';
+      const d = new Date(ts * 1000);
+      return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+
+    function formatDateFull(ts) {
+      if (!ts) return '—';
+      const d = new Date(ts * 1000);
+      return d.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+    }
+
+    // Mobile-safe modal helper (replaces window.confirm / window.prompt)
+    function openModal({ title, desc, showInput = false, inputType = 'text', inputPlaceholder = '', inputValue = '', confirmText = 'Confirm', confirmClass = '' }) {
+      return new Promise(resolve => {
+        MODAL_RESOLVE = resolve;
+        document.getElementById('modalTitle').textContent = title;
+        document.getElementById('modalDesc').textContent = desc || '';
+        const wrap = document.getElementById('modalInputWrap');
+        const inp = document.getElementById('modalInput');
+        if (showInput) {
+          wrap.classList.remove('hidden');
+          inp.type = inputType;
+          inp.placeholder = inputPlaceholder;
+          inp.value = inputValue;
+          setTimeout(() => inp.focus(), 50);
+        } else {
+          wrap.classList.add('hidden');
+        }
+        const cBtn = document.getElementById('modalConfirmBtn');
+        cBtn.textContent = confirmText;
+        cBtn.className = `btn sm ${confirmClass}`;
+        document.getElementById('modalBackdrop').style.display = 'flex';
+      });
+    }
+
+    function closeModal(val) {
+      document.getElementById('modalBackdrop').style.display = 'none';
+      if (MODAL_RESOLVE) {
+        const fn = MODAL_RESOLVE;
+        MODAL_RESOLVE = null;
+        fn(val);
+      }
+    }
+
+    function confirmModal() {
+      const wrap = document.getElementById('modalInputWrap');
+      if (!wrap.classList.contains('hidden')) {
+        closeModal(document.getElementById('modalInput').value);
+      } else {
+        closeModal(true);
+      }
+    }
+
+    async function apiFetch(url, options = {}) {
+      const headers = Object.assign({}, options.headers || {}, {
+        'X-Telegram-Init-Data': INIT_DATA
+      });
+      const res = await fetch(url, Object.assign({}, options, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `Request failed (${res.status})`);
+      }
+      return data;
+    }
+
+    async function bootstrap() {
+      if (!INIT_DATA) {
+        const err = document.getElementById('authError');
+        err.innerHTML = '<h3>Open Inside Telegram</h3><p>This dashboard runs as a Telegram Mini App. Please launch it from your bot menu.</p>';
+        err.classList.remove('hidden');
+        return;
+      }
+
+      try {
+        const data = await apiFetch('/api/me');
+        ME = data.user;
+        PERMS = data.permissions || {};
+        MY_STAFF_PROFILE = data.staff_profile;
+
+        const isStaff = ['owner', 'admin', 'moderator'].includes(ME.role);
+        document.getElementById('appBrand').textContent = isStaff ? '✨ Staff Dashboard' : '🎫 Support Desk';
+
+        const rolePill = document.getElementById('rolePill');
+        rolePill.textContent = ME.role;
+        rolePill.className = `role-pill ${ME.role}`;
+
+        const catSel = document.getElementById('newCategory');
+        catSel.innerHTML = (data.categories || []).map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+
+        document.getElementById('autoFillInfo').innerHTML =
+          `<b>Name:</b> ${escapeHtml(ME.name)}<br>` +
+          `<b>Username:</b> ${ME.username ? '@' + escapeHtml(ME.username) : 'Not set'}<br>` +
+          `<b>Telegram ID:</b> <code>${ME.id}</code>`;
+
+        if (isStaff) {
+          renderDutyBtn();
+          document.getElementById('ticketControls').classList.remove('hidden');
+        }
+        if (PERMS.view_log_identities) {
+          document.getElementById('logSearchInput').placeholder = 'Search User ID, name, @username, msg ID, or text...';
+        }
+
+        buildTabs();
+        buildModSubtabs();
+        document.getElementById('mainShell').classList.remove('hidden');
+
+        // Deep-link check (?ticket=42)
+        const params = new URLSearchParams(window.location.search);
+        const deepTicket = params.get('ticket');
+        if (deepTicket && /^\d+$/.test(deepTicket)) {
+          openChatView(parseInt(deepTicket, 10));
+        } else {
+          switchTab(CURRENT_TAB);
+        }
+      } catch (e) {
+        const err = document.getElementById('authError');
+        err.innerHTML = `<h3>Unable to Load</h3><p>${escapeHtml(e.message)}</p>`;
+        err.classList.remove('hidden');
+      }
+    }
+
+    function renderDutyBtn() {
+      const btn = document.getElementById('dutyBtn');
+      btn.classList.remove('hidden');
+      const avail = MY_STAFF_PROFILE && MY_STAFF_PROFILE.is_available;
+      btn.textContent = avail ? '🟢 Available' : '🔴 Away';
+    }
+
+    async function toggleMyDuty() {
+      try {
+        const nextVal = !(MY_STAFF_PROFILE && MY_STAFF_PROFILE.is_available);
+        const data = await apiFetch('/api/staff/availability', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_available: nextVal })
+        });
+        MY_STAFF_PROFILE.is_available = data.is_available;
+        renderDutyBtn();
+        showToast(data.is_available ? 'Marked Available for auto-assign' : 'Marked Away');
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    function buildTabs() {
+      const bar = document.getElementById('tabsBar');
+      let tabs = [];
+      if (ME.role === 'owner') {
+        tabs = [
+          { id: 'logs', label: '📋 Logs' },
+          { id: 'tickets', label: '🎫 Tickets' },
+          { id: 'subs', label: '💎 Subs' },
+          { id: 'mod', label: '🛡️ Mod' },
+          { id: 'team', label: '👥 Team' }
+        ];
+        CURRENT_TAB = 'logs';
+      } else if (ME.role === 'admin') {
+        tabs = [
+          { id: 'logs', label: '📋 Logs' },
+          { id: 'tickets', label: '🎫 Tickets' },
+          { id: 'mod', label: '🛡️ Mod' }
+        ];
+        CURRENT_TAB = 'logs';
+      } else if (ME.role === 'moderator') {
+        tabs = [
+          { id: 'logs', label: '📋 Logs' },
+          { id: 'tickets', label: '🎫 Tickets' },
+          { id: 'mod', label: '⏱️ Timeouts' }
+        ];
+        CURRENT_TAB = 'logs';
+      } else {
+        tabs = [
+          { id: 'tickets', label: '🎫 My Tickets' },
+          { id: 'new', label: '+ New Ticket' }
+        ];
+        CURRENT_TAB = 'tickets';
+      }
+
+      bar.innerHTML = tabs.map(t =>
+        `<div class="tab ${t.id === CURRENT_TAB ? 'active' : ''}" data-tab="${t.id}" onclick="switchTab('${t.id}')">${t.label}</div>`
+      ).join('');
+    }
+
+    function buildModSubtabs() {
+      const box = document.getElementById('modSubtabs');
+      const items = [];
+      if (PERMS.manage_timeouts) items.push({ id: 'timeouts', label: '⏱️ Timeouts' });
+      if (PERMS.manage_bans) items.push({ id: 'bans', label: '🚫 Bans' });
+      if (PERMS.manage_banned_words) items.push({ id: 'words', label: '🤬 Banned Words' });
+      if (PERMS.manage_watchlist) items.push({ id: 'watch', label: '👁️ Watchlist' });
+
+      box.innerHTML = items.map(it =>
+        `<button class="chip ${it.id === MOD_SUBTAB ? 'active' : ''}" data-sub="${it.id}" onclick="switchModSubtab('${it.id}')">${it.label}</button>`
+      ).join('');
+    }
+
+    function switchTab(tabId) {
+      CURRENT_TAB = tabId;
+      document.querySelectorAll('#tabsBar .tab').forEach(el => {
+        el.classList.toggle('active', el.dataset.tab === tabId);
+      });
+
+      const views = {
+        tickets: 'viewTickets',
+        new: 'viewNewTicket',
+        logs: 'viewLogs',
+        mod: 'viewMod',
+        subs: 'viewSubs',
+        team: 'viewTeam'
+      };
+      Object.entries(views).forEach(([k, id]) => {
+        document.getElementById(id).classList.toggle('hidden', k !== tabId);
+      });
+
+      if (tabId === 'tickets') loadTickets();
+      else if (tabId === 'logs') loadLogs();
+      else if (tabId === 'mod') switchModSubtab(MOD_SUBTAB);
+      else if (tabId === 'subs') loadSubscribers();
+      else if (tabId === 'team') loadStaff();
+    }
+
+    function switchModSubtab(subId) {
+      MOD_SUBTAB = subId;
+      document.querySelectorAll('#modSubtabs .chip').forEach(el => {
+        el.classList.toggle('active', el.dataset.sub === subId);
+      });
+      document.getElementById('modPaneTimeouts').classList.toggle('hidden', subId !== 'timeouts');
+      document.getElementById('modPaneBans').classList.toggle('hidden', subId !== 'bans');
+      document.getElementById('modPaneWords').classList.toggle('hidden', subId !== 'words');
+      document.getElementById('modPaneWatch').classList.toggle('hidden', subId !== 'watch');
+
+      if (subId === 'timeouts') loadTimeouts();
+      else if (subId === 'bans') loadBans();
+      else if (subId === 'words') loadBannedWords();
+      else if (subId === 'watch') loadWatchlist();
+    }
+
+    // ==========================================
+    // SEPARATE LOGS TAB (MAIN & MARKETPLACE)
+    // ==========================================
+
+    function switchLogChannel(ch) {
+      LOG_CHANNEL = ch;
+      document.getElementById('logTabMain').classList.toggle('active', ch === 'main');
+      document.getElementById('logTabMarket').classList.toggle('active', ch === 'market');
+      loadLogs();
+    }
+
+    function debouncedLoadLogs() {
+      clearTimeout(LOG_SEARCH_TIMER);
+      LOG_SEARCH_TIMER = setTimeout(loadLogs, 250);
+    }
+
+    async function loadLogs() {
+      const box = document.getElementById('logsContainer');
+      box.innerHTML = '<div class="empty-state">Loading logs...</div>';
+      try {
+        const q = encodeURIComponent(document.getElementById('logSearchInput').value.trim());
+        const data = await apiFetch(`/api/logs?channel=${LOG_CHANNEL}&q=${q}`);
+        const logs = data.logs || [];
+        if (!logs.length) {
+          box.innerHTML = `<div class="empty-state">No ${LOG_CHANNEL === 'main' ? 'Main Channel' : 'Marketplace'} posts logged yet.</div>`;
+          return;
+        }
+
+        box.innerHTML = logs.map(item => {
+          const isPartnerMain = item.channel_type === 'main' && item.is_partner;
+          const cardClass = isPartnerMain ? 'card partner-card' : (item.is_watched ? 'card watched-card' : 'card');
+
+          // Identity line: Owner sees name + @username; Admin/Mod see User ID only
+          let identityHtml = `<span>User ID: <code>${item.user_id}</code></span>`;
+          if (PERMS.view_log_identities && item.user_name) {
+            const handle = item.username ? ` (@${escapeHtml(item.username)})` : '';
+            identityHtml = `<span><b>${escapeHtml(item.user_name)}</b>${handle} • <code>${item.user_id}</code></span>`;
+          }
+
+          const badges = [];
+          if (item.is_partner) badges.push('<span class="badge partner">🤝 Verified Partner</span>');
+          else badges.push(`<span class="badge open">${escapeHtml(item.tier_code)}</span>`);
+          if (item.is_watched) badges.push('<span class="badge watched">👁️ Watched</span>');
+
+          const bodyHtml = item.content
+            ? `<div class="log-body">${escapeHtml(item.content)}</div>`
+            : `<div class="ticket-meta" style="margin:6px 0;"><i>[Media post with no caption]</i></div>`;
+
+          const photoHtml = item.photo_url
+            ? `<img class="log-photo" src="${item.photo_url}" alt="Post Photo" onclick="openLightbox('${item.photo_url}')" />`
+            : '';
+
+          // Action / Stamp area
+          let footerHtml = '';
+          if (item.action_taken) {
+            footerHtml = `<div class="handled-stamp">✅ Handled by ${escapeHtml(item.actioned_by_name || 'Staff')} — ${escapeHtml(item.action_taken)}</div>`;
+          } else if (isPartnerMain) {
+            footerHtml = `<div class="partner-stamp">🤝 VERIFIED PARTNER — ADS ALLOWED (Quick timeout disabled)</div>`;
+          } else {
+            const punishLabel = item.channel_type === 'main'
+              ? '🗑 Delete + 1-Week Timeout (Ad in Main)'
+              : '🗑 Delete + 1-Week Timeout (Confession in Market)';
+            footerHtml = `
+              <div class="row-wrap" style="margin-top:8px;">
+                <button class="btn danger sm" style="flex:1;" onclick="comboPunish(${item.id}, '${item.channel_type}', ${item.user_id})">${punishLabel}</button>
+              </div>
+            `;
+          }
+
+          // Owner quick watchlist toggle
+          let watchBtnHtml = '';
+          if (PERMS.manage_watchlist) {
+            watchBtnHtml = item.is_watched
+              ? `<button class="btn secondary sm" onclick="toggleWatchFromLog(${item.user_id}, false)">👁️ Unwatch</button>`
+              : `<button class="btn secondary sm" onclick="toggleWatchFromLog(${item.user_id}, true)">👁️ Watch</button>`;
+          }
+
+          return `
+            <div class="${cardClass}">
+              <div class="row-between">
+                <span class="ticket-meta">Msg #${item.message_id} • ${formatTime(item.created_at)}</span>
+                <div class="row-wrap">${badges.join('')}</div>
+              </div>
+              <div class="row-between" style="margin-top:6px;">
+                <div class="ticket-meta">${identityHtml}</div>
+                ${watchBtnHtml}
+              </div>
+              ${photoHtml}
+              ${bodyHtml}
+              ${footerHtml}
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function comboPunish(logId, channelType, uid) {
+      const reasonPreview = channelType === 'main'
+        ? 'Posted ad in Confession channel'
+        : 'Posted confession in Ad channel';
+      const ok = await openModal({
+        title: 'Confirm Delete + 1-Week Timeout',
+        desc: `This will delete the live message from the channel, timeout user ${uid} for 7 days (${reasonPreview}), and clear their pending queue.`,
+        confirmText: 'Delete & Timeout',
+        confirmClass: 'danger'
+      });
+      if (!ok) return;
+
+      try {
+        const data = await apiFetch(`/api/logs/${logId}/combo_punish`, { method: 'POST' });
+        showToast(data.deleted ? 'Post deleted & 1-week timeout applied!' : '1-week timeout applied (post already gone)');
+        loadLogs();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function toggleWatchFromLog(uid, shouldWatch) {
+      try {
+        await apiFetch(`/api/owner/watchlist/${uid}`, { method: shouldWatch ? 'POST' : 'DELETE' });
+        showToast(shouldWatch ? `Silently watching ${uid}` : `Removed ${uid} from watchlist`);
+        loadLogs();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    // ==========================================
+    // TICKETS TAB & CHAT VIEW
+    // ==========================================
+
+    function setTicketFilter(status, btnEl) {
+      TICKET_FILTER = status;
+      document.querySelectorAll('#ticketFilterChips .chip').forEach(c => c.classList.remove('active'));
+      btnEl.classList.add('active');
+      loadTickets();
+    }
+
+    function debouncedLoadTickets() {
+      clearTimeout(TICKET_SEARCH_TIMER);
+      TICKET_SEARCH_TIMER = setTimeout(loadTickets, 250);
+    }
+
+    async function loadTickets() {
+      const box = document.getElementById('ticketsContainer');
+      try {
+        const isStaff = ['owner', 'admin', 'moderator'].includes(ME.role);
+        const q = isStaff ? encodeURIComponent(document.getElementById('ticketSearchInput').value.trim()) : '';
+        const filter = isStaff ? TICKET_FILTER : 'all';
+        const data = await apiFetch(`/api/tickets?status=${filter}&q=${q}`);
+        const list = data.tickets || [];
+
+        if (!list.length) {
+          box.innerHTML = '<div class="empty-state">No tickets here yet.</div>';
+          return;
+        }
+
+        box.innerHTML = list.map(t => {
+          const staffLine = ME.role === 'user'
+            ? `Handled by: ${escapeHtml(t.assigned_name)}`
+            : `User: ${escapeHtml(t.user_name)} (#${t.user_id}) • Assigned: ${escapeHtml(t.assigned_name)}`;
+
+          let restrBadges = '';
+          if (t.user_restriction) {
+            if (t.user_restriction.is_banned) restrBadges += '<span class="badge danger">🚫 Banned</span>';
+            if (t.user_restriction.is_timed_out) restrBadges += `<span class="badge watched">⏳ Timed Out (${escapeHtml(t.user_restriction.timeout_remaining)})</span>`;
+          }
+
+          return `
+            <div class="card ticket-card" onclick="openChatView(${t.id})">
+              <div class="row-between">
+                <span class="ticket-meta">#${t.id} • ${escapeHtml(t.category)}</span>
+                <span class="badge ${escapeHtml(t.status)}">${escapeHtml(t.status)}</span>
+              </div>
+              <div class="ticket-subject">${escapeHtml(t.subject)}</div>
+              <div class="ticket-meta">${staffLine}</div>
+              ${restrBadges ? `<div class="row-wrap" style="margin-top:6px;">${restrBadges}</div>` : ''}
+              ${t.preview ? `<div class="ticket-preview">${escapeHtml(t.preview)}</div>` : ''}
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function createTicket() {
+      const btn = document.getElementById('submitTicketBtn');
+      const category = document.getElementById('newCategory').value;
+      const subject = document.getElementById('newSubject').value.trim();
+      const body = document.getElementById('newBody').value.trim();
+      const mediaFile = document.getElementById('newMedia').files[0];
+
+      if (!subject) return showToast('Please enter a subject.');
+      if (!body && !mediaFile) return showToast('Please enter details or attach a file.');
+      if (mediaFile && mediaFile.size > 5 * 1024 * 1024) return showToast('File exceeds 5 MB limit.');
+
+      const form = new FormData();
+      form.append('category', category);
+      form.append('subject', subject);
+      form.append('body', body);
+      if (mediaFile) form.append('media', mediaFile);
+
+      btn.disabled = true;
+      btn.textContent = 'Submitting...';
+      try {
+        const data = await apiFetch('/api/tickets', { method: 'POST', body: form });
+        document.getElementById('newSubject').value = '';
+        document.getElementById('newBody').value = '';
+        document.getElementById('newMedia').value = '';
+        showToast(`Ticket #${data.ticket.id} created!`);
+        openChatView(data.ticket.id);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Submit Ticket';
+      }
+    }
+
+    async function openChatView(ticketId) {
+      ACTIVE_TICKET_ID = ticketId;
+      LAST_MSG_ID = 0;
+      document.getElementById('messagesList').innerHTML = '';
+      document.getElementById('mainShell').classList.add('hidden');
+      document.getElementById('chatShell').classList.remove('hidden');
+
+      await fetchTicketState(true);
+      clearInterval(POLL_TIMER);
+      POLL_TIMER = setInterval(() => fetchTicketState(false), 3000);
+    }
+
+    function closeChatView() {
+      clearInterval(POLL_TIMER);
+      ACTIVE_TICKET_ID = null;
+      LAST_MSG_ID = 0;
+      document.getElementById('chatShell').classList.add('hidden');
+      document.getElementById('mainShell').classList.remove('hidden');
+      switchTab(CURRENT_TAB);
+    }
+
+    async function fetchTicketState(isInitial) {
+      if (!ACTIVE_TICKET_ID) return;
+      try {
+        const data = await apiFetch(`/api/tickets/${ACTIVE_TICKET_ID}?after=${LAST_MSG_ID}`);
+        renderChatHeader(data.ticket, data.can_reply);
+        appendMessages(data.messages || [], isInitial);
+      } catch (e) {
+        if (isInitial) {
+          showToast(e.message);
+          closeChatView();
+        }
+      }
+    }
+
+    function renderChatHeader(t, canReply) {
+      const badge = document.getElementById('chatStatusBadge');
+      badge.textContent = t.status;
+      badge.className = `badge ${t.status}`;
+
+      document.getElementById('chatTitle').textContent = `#${t.id} — ${t.subject}`;
+      const userBit = ME.role === 'user'
+        ? `Category: ${t.category} • Handled by: ${t.assigned_name}`
+        : `Category: ${t.category} • User: ${t.user_name} (${t.username ? '@' + t.username + ' | ' : ''}ID: ${t.user_id}) • Assigned: ${t.assigned_name}`;
+      document.getElementById('chatMeta').textContent = userBit;
+
+      // Live Restriction Card for Staff
+      const restrBox = document.getElementById('chatRestrictionArea');
+      const r = t.user_restriction;
+      let restrHtml = '';
+      if (r && r.is_banned) {
+        const unbanBtn = PERMS.manage_bans
+          ? `<button class="btn success sm" onclick="quickUnbanFromTicket(${t.user_id})">✅ Unban User</button>`
+          : '';
+        restrHtml += `
+          <div class="restriction-box">
+            <div class="row-between">
+              <span>🚫 <b>BANNED</b> — ${escapeHtml(r.ban_reason)}</span>
+              ${unbanBtn}
+            </div>
+          </div>
+        `;
+      }
+      if (r && r.is_timed_out) {
+        const liftBtn = PERMS.manage_timeouts
+          ? `<button class="btn success sm" onclick="quickLiftTimeoutFromTicket(${t.user_id})">🔓 Lift Timeout</button>`
+          : '';
+        restrHtml += `
+          <div class="restriction-box warn">
+            <div class="row-between">
+              <span>⏳ <b>TIMED OUT (${escapeHtml(r.timeout_remaining)} left)</b> — ${escapeHtml(r.timeout_reason)}</span>
+              ${liftBtn}
+            </div>
+          </div>
+        `;
+      }
+      restrBox.innerHTML = restrHtml;
+
+      // Staff ticket actions
+      const actBox = document.getElementById('chatActions');
+      const btns = [];
+      const isManagerRole = ['owner', 'admin', 'manager'].includes(t.assigned_role);
+
+      if (ME.role === 'moderator' && t.status !== 'closed' && !isManagerRole && t.assigned_to === ME.id) {
+        if (t.status !== 'escalated') {
+          btns.push(`<button class="btn warn sm" onclick="escalateTicket(${t.id})">⬆️ Escalate</button>`);
+        }
+        btns.push(`<button class="btn success sm" onclick="closeTicket(${t.id})">✅ Mark Closed</button>`);
+      }
+      if (PERMS.takeover_tickets) {
+        if (t.status !== 'closed' && !(isManagerRole && t.assigned_to === ME.id)) {
+          btns.push(`<button class="btn warn sm" onclick="takeoverTicket(${t.id})">⚡ Take Over</button>`);
+        }
+        if (t.status !== 'closed') {
+          btns.push(`<button class="btn success sm" onclick="closeTicket(${t.id})">✅ Mark Closed</button>`);
+        } else {
+          btns.push(`<button class="btn secondary sm" onclick="reopenTicket(${t.id})">🔄 Reopen</button>`);
+        }
+      }
+      actBox.innerHTML = btns.join('');
+
+      // Composer vs Locked banner
+      const composer = document.getElementById('chatComposer');
+      const locked = document.getElementById('chatLockedBanner');
+      const internalWrap = document.getElementById('internalToggleWrap');
+
+      if (canReply) {
+        composer.classList.remove('hidden');
+        locked.classList.add('hidden');
+        if (['owner', 'admin', 'moderator'].includes(ME.role)) {
+          internalWrap.classList.remove('hidden');
+        } else {
+          internalWrap.classList.add('hidden');
+          document.getElementById('internalCheckbox').checked = false;
+        }
+      } else {
+        composer.classList.add('hidden');
+        locked.classList.remove('hidden');
+        if (t.status === 'closed') {
+          locked.textContent = '🔒 This ticket is closed. Chat history is read-only.';
+        } else if (ME.role === 'moderator' && isManagerRole) {
+          locked.textContent = '⚡ A Manager has taken over this ticket (read-only for moderators).';
+        } else {
+          locked.textContent = 'Read-only view.';
+        }
+      }
+    }
+
+    async function quickLiftTimeoutFromTicket(uid) {
+      const ok = await openModal({
+        title: 'Lift Timeout',
+        desc: `Remove active timeout for user ${uid} right now?`,
+        confirmText: 'Lift Timeout',
+        confirmClass: 'success'
+      });
+      if (!ok) return;
+      try {
+        await apiFetch(`/api/mod/timeouts/${uid}`, { method: 'DELETE' });
+        showToast(`Timeout lifted for ${uid}`);
+        fetchTicketState(false);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function quickUnbanFromTicket(uid) {
+      const ok = await openModal({
+        title: 'Unban User',
+        desc: `Lift permanent ban for user ${uid}?`,
+        confirmText: 'Unban',
+        confirmClass: 'success'
+      });
+      if (!ok) return;
+      try {
+        await apiFetch(`/api/mod/bans/${uid}`, { method: 'DELETE' });
+        showToast(`User ${uid} unbanned`);
+        fetchTicketState(false);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    function appendMessages(msgs, forceScroll) {
+      if (!msgs.length) return;
+      const list = document.getElementById('messagesList');
+      const nearBottom = (list.scrollHeight - list.scrollTop - list.clientHeight) < 80;
+
+      for (const m of msgs) {
+        if (m.id <= LAST_MSG_ID) continue;
+        LAST_MSG_ID = m.id;
+
+        const wrap = document.createElement('div');
+        if (m.sender_role === 'system') {
+          wrap.className = 'msg-wrap system';
+          wrap.innerHTML = `<div class="msg-bubble">${escapeHtml(m.body)}</div>`;
+        } else {
+          const isMe = m.sender_id === ME.id;
+          wrap.className = `msg-wrap ${isMe ? 'me' : 'other'} ${m.is_internal ? 'internal' : ''}`;
+
+          let mediaHtml = '';
+          if (m.media_url) {
+            if (m.media_type === 'image') {
+              mediaHtml = `<img class="msg-img" src="${m.media_url}" alt="Attachment" onclick="openLightbox('${m.media_url}')" />`;
+            } else if (m.media_type === 'video') {
+              mediaHtml = `<video class="msg-video" src="${m.media_url}" controls playsinline></video>`;
+            } else {
+              mediaHtml = `<a class="msg-file-link" href="${m.media_url}" target="_blank" rel="noopener">📄 ${escapeHtml(m.media_name || 'Download File')}</a>`;
+            }
+          }
+
+          const internalTag = m.is_internal ? '🔒 Internal • ' : '';
+          wrap.innerHTML =
+            `<div class="msg-sender">${internalTag}${escapeHtml(m.sender_label)}</div>` +
+            `<div class="msg-bubble">${escapeHtml(m.body)}${mediaHtml}</div>` +
+            `<div class="msg-time">${formatTime(m.created_at)}</div>`;
+        }
+        list.appendChild(wrap);
+      }
+
+      if (forceScroll || nearBottom) {
+        list.scrollTop = list.scrollHeight;
+      }
+    }
+
+    function openLightbox(url) {
+      document.getElementById('lightboxImg').src = url;
+      document.getElementById('lightbox').style.display = 'flex';
+    }
+
+    function onChatFileChange() {
+      const f = document.getElementById('chatMediaInput').files[0];
+      const preview = document.getElementById('chatFilePreview');
+      if (f) {
+        if (f.size > 5 * 1024 * 1024) {
+          showToast('File exceeds 5 MB limit.');
+          clearChatFile();
+          return;
+        }
+        document.getElementById('chatFileName').textContent = '📎 ' + f.name;
+        preview.classList.remove('hidden');
+      } else {
+        preview.classList.add('hidden');
+      }
+    }
+
+    function clearChatFile() {
+      document.getElementById('chatMediaInput').value = '';
+      document.getElementById('chatFilePreview').classList.add('hidden');
+    }
+
+    async function sendMessage() {
+      const input = document.getElementById('chatInput');
+      const body = input.value.trim();
+      const fileInput = document.getElementById('chatMediaInput');
+      const file = fileInput.files[0];
+      const isInternal = document.getElementById('internalCheckbox').checked;
+
+      if (!body && !file) return;
+
+      const form = new FormData();
+      form.append('body', body);
+      form.append('is_internal', isInternal ? '1' : '0');
+      if (file) form.append('media', file);
+
+      const btn = document.getElementById('sendMsgBtn');
+      btn.disabled = true;
+      try {
+        const data = await apiFetch(`/api/tickets/${ACTIVE_TICKET_ID}/messages`, {
+          method: 'POST',
+          body: form
+        });
+        input.value = '';
+        clearChatFile();
+        appendMessages([data.message], true);
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function escalateTicket(id) {
+      const reason = await openModal({
+        title: 'Escalate to Manager',
+        desc: 'Add an optional internal note explaining why you are escalating this ticket:',
+        showInput: true,
+        inputPlaceholder: 'Reason for escalation (optional)',
+        confirmText: 'Escalate',
+        confirmClass: 'warn'
+      });
+      if (reason === null) return;
+      try {
+        await apiFetch(`/api/tickets/${id}/escalate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason })
+        });
+        showToast('Escalated to Manager');
+        fetchTicketState(true);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function takeoverTicket(id) {
+      try {
+        await apiFetch(`/api/tickets/${id}/takeover`, { method: 'POST' });
+        showToast('You have taken over this ticket');
+        fetchTicketState(true);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function closeTicket(id) {
+      const ok = await openModal({
+        title: 'Close Ticket',
+        desc: `Mark Ticket #${id} as closed? The user will still be able to read the chat history.`,
+        confirmText: 'Mark Closed',
+        confirmClass: 'success'
+      });
+      if (!ok) return;
+      try {
+        await apiFetch(`/api/tickets/${id}/close`, { method: 'POST' });
+        showToast('Ticket closed');
+        fetchTicketState(true);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function reopenTicket(id) {
+      try {
+        await apiFetch(`/api/tickets/${id}/reopen`, { method: 'POST' });
+        showToast('Ticket reopened');
+        fetchTicketState(true);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    // ==========================================
+    // MODERATION TAB (TIMEOUTS, BANS, WORDS, WATCHLIST)
+    // ==========================================
+
+    async function loadTimeouts() {
+      const box = document.getElementById('timeoutsList');
+      try {
+        const data = await apiFetch('/api/mod/timeouts');
+        const list = data.timeouts || [];
+        if (!list.length) {
+          box.innerHTML = '<div class="empty-state">No active timeouts.</div>';
+          return;
+        }
+        box.innerHTML = list.map(t => {
+          const idLine = (PERMS.view_log_identities && t.user_name)
+            ? `<b>${escapeHtml(t.user_name)}</b> ${t.username ? '(@' + escapeHtml(t.username) + ')' : ''} • <code>${t.user_id}</code>`
+            : `User ID: <code>${t.user_id}</code>`;
+          return `
+            <div class="card">
+              <div class="row-between">
+                <div class="ticket-meta">${idLine}</div>
+                <span class="badge watched">${escapeHtml(t.remaining_str)} left</span>
+              </div>
+              <div class="ticket-meta" style="margin-top:6px;"><b>Reason:</b> ${escapeHtml(t.reason)}</div>
+              <div class="row-between" style="margin-top:8px;">
+                <span class="ticket-meta">Ends: ${formatTime(t.expiry)}</span>
+                <button class="btn success sm" onclick="liftTimeout(${t.user_id})">🔓 Lift</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function submitTimeout() {
+      const uid = document.getElementById('toUserId').value.trim();
+      const mins = document.getElementById('toMinutes').value.trim();
+      const reason = document.getElementById('toReason').value.trim();
+      if (!uid || !mins) return showToast('Enter User ID and Minutes.');
+      try {
+        await apiFetch('/api/mod/timeouts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: Number(uid), minutes: Number(mins), reason })
+        });
+        document.getElementById('toUserId').value = '';
+        document.getElementById('toReason').value = '';
+        showToast(`Timeout applied to ${uid}`);
+        loadTimeouts();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function liftTimeout(uid) {
+      const ok = await openModal({
+        title: 'Lift Timeout',
+        desc: `Remove timeout for user ${uid}?`,
+        confirmText: 'Lift',
+        confirmClass: 'success'
+      });
+      if (!ok) return;
+      try {
+        await apiFetch(`/api/mod/timeouts/${uid}`, { method: 'DELETE' });
+        showToast(`Timeout lifted for ${uid}`);
+        loadTimeouts();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function loadBans() {
+      const box = document.getElementById('bansList');
+      try {
+        const data = await apiFetch('/api/mod/bans');
+        const list = data.bans || [];
+        if (!list.length) {
+          box.innerHTML = '<div class="empty-state">No banned users.</div>';
+          return;
+        }
+        box.innerHTML = list.map(b => {
+          const idLine = (PERMS.view_log_identities && b.user_name)
+            ? `<b>${escapeHtml(b.user_name)}</b> ${b.username ? '(@' + escapeHtml(b.username) + ')' : ''} • <code>${b.user_id}</code>`
+            : `User ID: <code>${b.user_id}</code>`;
+          return `
+            <div class="card">
+              <div class="row-between">
+                <div class="ticket-meta">${idLine}</div>
+                <button class="btn success sm" onclick="unbanUser(${b.user_id})">✅ Unban</button>
+              </div>
+              <div class="ticket-meta" style="margin-top:6px;"><b>Reason:</b> ${escapeHtml(b.reason)}</div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function submitBan() {
+      const uid = document.getElementById('banUserId').value.trim();
+      const reason = document.getElementById('banReason').value.trim();
+      if (!uid) return showToast('Enter a User ID.');
+      const ok = await openModal({
+        title: 'Confirm Permanent Ban',
+        desc: `Permanently ban user ${uid} and clear all their pending posts?`,
+        confirmText: 'Ban User',
+        confirmClass: 'danger'
+      });
+      if (!ok) return;
+      try {
+        await apiFetch('/api/mod/bans', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: Number(uid), reason })
+        });
+        document.getElementById('banUserId').value = '';
+        document.getElementById('banReason').value = '';
+        showToast(`User ${uid} permanently banned`);
+        loadBans();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function unbanUser(uid) {
+      const ok = await openModal({
+        title: 'Lift Ban',
+        desc: `Unban user ${uid}?`,
+        confirmText: 'Unban',
+        confirmClass: 'success'
+      });
+      if (!ok) return;
+      try {
+        await apiFetch(`/api/mod/bans/${uid}`, { method: 'DELETE' });
+        showToast(`User ${uid} unbanned`);
+        loadBans();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function loadBannedWords() {
+      const box = document.getElementById('wordsList');
+      try {
+        const data = await apiFetch('/api/mod/words');
+        const words = data.words || [];
+        if (!words.length) {
+          box.innerHTML = '<div class="ticket-meta">No banned words yet.</div>';
+          return;
+        }
+        box.innerHTML = words.map(w =>
+          `<span class="word-chip">${escapeHtml(w)}<button onclick="removeBannedWord('${escapeHtml(w).replace(/'/g, "\\'")}')">✕</button></span>`
+        ).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function addBannedWord() {
+      const inp = document.getElementById('newWordInput');
+      const word = inp.value.trim();
+      if (!word) return showToast('Enter a word.');
+      try {
+        await apiFetch('/api/mod/words', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ word })
+        });
+        inp.value = '';
+        showToast(`Added "${word}"`);
+        loadBannedWords();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function removeBannedWord(word) {
+      try {
+        await apiFetch('/api/mod/words', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ word })
+        });
+        showToast(`Removed "${word}"`);
+        loadBannedWords();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function loadWatchlist() {
+      const box = document.getElementById('watchlistContainer');
+      try {
+        const data = await apiFetch('/api/owner/watchlist');
+        const list = data.watchlist || [];
+        if (!list.length) {
+          box.innerHTML = '<div class="empty-state">Watchlist is empty.</div>';
+          return;
+        }
+        box.innerHTML = list.map(w => `
+          <div class="card">
+            <div class="row-between">
+              <div class="ticket-meta">
+                <b>${escapeHtml(w.user_name)}</b> ${w.username ? '(@' + escapeHtml(w.username) + ')' : ''}<br>
+                ID: <code>${w.user_id}</code>
+              </div>
+              <button class="btn secondary sm" onclick="removeWatchUser(${w.user_id})">Remove</button>
+            </div>
+          </div>
+        `).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function addWatchUser() {
+      const inp = document.getElementById('watchUserId');
+      const uid = inp.value.trim();
+      if (!uid) return showToast('Enter a User ID.');
+      try {
+        await apiFetch(`/api/owner/watchlist/${Number(uid)}`, { method: 'POST' });
+        inp.value = '';
+        showToast(`Silently watching ${uid}`);
+        loadWatchlist();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function removeWatchUser(uid) {
+      try {
+        await apiFetch(`/api/owner/watchlist/${uid}`, { method: 'DELETE' });
+        showToast(`Removed ${uid} from watchlist`);
+        loadWatchlist();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    // ==========================================
+    // OWNER-ONLY: ACTIVE SUBSCRIBERS TAB
+    // ==========================================
+
+    async function loadSubscribers() {
+      const box = document.getElementById('subsContainer');
+      try {
+        const data = await apiFetch('/api/owner/subscribers');
+        const list = data.subscribers || [];
+        document.getElementById('subsCountLabel').textContent = `Active Subscribers (${list.length})`;
+        if (!list.length) {
+          box.innerHTML = '<div class="empty-state">No active subscribers right now.</div>';
+          return;
+        }
+
+        box.innerHTML = list.map(s => {
+          const m = (s.method || 'Legacy').toLowerCase();
+          const methodClass = m === 'stars' ? 'stars' : (m === 'partner' ? 'partner' : (m === 'gift' ? 'gift' : 'legacy'));
+          const tierClass = s.tier === 'p' ? 'partner' : 'open';
+          const durText = s.duration_days ? `${s.duration_days} days` : 'Legacy';
+
+          return `
+            <div class="card ${s.tier === 'p' ? 'partner-card' : ''}">
+              <div class="row-between">
+                <div class="ticket-meta">
+                  <b>${escapeHtml(s.user_name)}</b> ${s.username ? '(@' + escapeHtml(s.username) + ')' : ''}<br>
+                  ID: <code>${s.user_id}</code>
+                </div>
+                <div class="row-wrap">
+                  <span class="badge ${tierClass}">${escapeHtml(s.tier_name)} (${escapeHtml(s.tier_code)})</span>
+                  <span class="badge ${methodClass}">${escapeHtml(s.method)}</span>
+                </div>
+              </div>
+
+              <div class="stat-row">
+                <div class="stat-cell">Remaining<b>${escapeHtml(s.remaining_str)}</b></div>
+                <div class="stat-cell">Plan Duration<b>${escapeHtml(durText)}</b></div>
+                <div class="stat-cell">Started<b>${formatDateFull(s.started_at)}</b></div>
+                <div class="stat-cell">Expires<b>${formatDateFull(s.expiry)}</b></div>
+              </div>
+
+              <div class="row-wrap" style="margin-top:10px; justify-content:flex-end;">
+                <button class="btn secondary sm" onclick="extendSubscriber(${s.user_id})">➕ Extend</button>
+                <button class="btn danger sm" onclick="revokeSubscriber(${s.user_id})">❌ Revoke</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function grantSubscriber() {
+      const uid = document.getElementById('subUserId').value.trim();
+      const days = document.getElementById('subDays').value.trim();
+      const tier = document.getElementById('subTier').value;
+      if (!uid || !days) return showToast('Enter User ID and Days.');
+      try {
+        await apiFetch('/api/owner/subscribers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: Number(uid), tier, days: Number(days) })
+        });
+        document.getElementById('subUserId').value = '';
+        showToast(`Access granted to ${uid}!`);
+        loadSubscribers();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function extendSubscriber(uid) {
+      const days = await openModal({
+        title: 'Extend Subscription',
+        desc: `How many days would you like to add to user ${uid}?`,
+        showInput: true,
+        inputType: 'number',
+        inputValue: '14',
+        inputPlaceholder: 'Days to add',
+        confirmText: 'Extend',
+        confirmClass: 'success'
+      });
+      if (!days) return;
+      try {
+        await apiFetch(`/api/owner/subscribers/${uid}/extend`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ days: Number(days) })
+        });
+        showToast(`Extended user ${uid} by ${days} days`);
+        loadSubscribers();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    async function revokeSubscriber(uid) {
+      const reason = await openModal({
+        title: 'Revoke Subscription',
+        desc: `Revoke active subscription for user ${uid}?`,
+        showInput: true,
+        inputPlaceholder: 'Reason (optional)',
+        confirmText: 'Revoke',
+        confirmClass: 'danger'
+      });
+      if (reason === null) return;
+      try {
+        await apiFetch(`/api/owner/subscribers/${uid}`, {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason })
+        });
+        showToast(`Revoked subscription for ${uid}`);
+        loadSubscribers();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    // ==========================================
+    // OWNER-ONLY: TEAM & MOD DISPLAY NAMES TAB
+    // ==========================================
+
+    async function loadStaff() {
+      const box = document.getElementById('staffContainer');
+      try {
+        const data = await apiFetch('/api/manager/staff');
+        const list = data.staff || [];
+        if (!list.length) {
+          box.innerHTML = '<div class="empty-state">No staff found.</div>';
+          return;
+        }
+        box.innerHTML = list.map(s => {
+          const realInfo = s.real_name
+            ? ` • ${escapeHtml(s.real_name)}${s.username ? ' (@' + escapeHtml(s.username) + ')' : ''}`
+            : '';
+          return `
+            <div class="card">
+              <div class="row-between" style="margin-bottom:8px;">
+                <div>
+                  <span class="role-pill ${s.role}">${s.role}</span>
+                  <span class="ticket-meta" style="margin-left:6px;">ID: <code>${s.user_id}</code>${realInfo}</span>
+                </div>
+                <span class="ticket-meta">${s.open_tickets} open</span>
+              </div>
+              <label style="margin-top:4px;">Display Name (Shown in Ticket Chats)</label>
+              <input type="text" id="staffName_${s.user_id}" value="${escapeHtml(s.display_name)}" maxlength="40" />
+              <div class="row-between" style="margin-top:10px;">
+                <label style="margin:0; display:flex; align-items:center; gap:6px; color:var(--text);">
+                  <input type="checkbox" id="staffAvail_${s.user_id}" ${s.is_available ? 'checked' : ''} />
+                  Available for auto-assign
+                </label>
+                <button class="btn sm" onclick="saveStaff(${s.user_id})">Save</button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function saveStaff(uid) {
+      const name = document.getElementById(`staffName_${uid}`).value.trim();
+      const avail = document.getElementById(`staffAvail_${uid}`).checked;
+      if (!name) return showToast('Display name cannot be empty.');
+      try {
+        await apiFetch(`/api/manager/staff/${uid}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ display_name: name, is_available: avail })
+        });
+        showToast('Staff profile updated!');
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    bootstrap();
+  </script>
+</body>
+</html>
