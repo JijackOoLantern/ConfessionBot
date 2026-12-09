@@ -7,7 +7,9 @@ import asyncio
 import logging
 import html
 import json
+import sqlite3
 
+# Force the bot to use its own directory
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(SCRIPT_DIR)
 
@@ -17,7 +19,7 @@ try:
 except ImportError:
     pass
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.ext import (
     ApplicationBuilder, MessageHandler, filters, CommandHandler,
     ConversationHandler, CallbackQueryHandler, ContextTypes, Application
@@ -33,27 +35,35 @@ logging.getLogger("apscheduler").setLevel(logging.WARNING)
 try:
     TOKEN = os.environ.get('MARKET_BOT_TOKEN')
     SUB_BOT_URL = os.environ.get('SUB_BOT_URL', 'https://t.me/')
+    TICKET_APP_URL = os.environ.get('TICKET_APP_URL', '').strip()
     AD_CHANNEL_ID = os.environ.get('AD_CHANNEL_ID')
     OWNER_ID_STR = os.environ.get('OWNER_ID')
     LOG_CHANNEL_ID = os.environ.get('LOG_CHANNEL_ID')
-    MOD_LOG_CHANNEL_ID = os.environ.get('MOD_LOG_CHANNEL_ID') 
-    
-    required_vars = {'MARKET_BOT_TOKEN': TOKEN, 'AD_CHANNEL_ID': AD_CHANNEL_ID, 'OWNER_ID': OWNER_ID_STR, 'LOG_CHANNEL_ID': LOG_CHANNEL_ID, 'MOD_LOG_CHANNEL_ID': MOD_LOG_CHANNEL_ID}
+    MOD_LOG_CHANNEL_ID = os.environ.get('MOD_LOG_CHANNEL_ID')
+
+    required_vars = {
+        'MARKET_BOT_TOKEN': TOKEN,
+        'AD_CHANNEL_ID': AD_CHANNEL_ID,
+        'OWNER_ID': OWNER_ID_STR,
+        'LOG_CHANNEL_ID': LOG_CHANNEL_ID,
+        'MOD_LOG_CHANNEL_ID': MOD_LOG_CHANNEL_ID
+    }
     missing_vars = [name for name, val in required_vars.items() if not val]
     if missing_vars:
         print(f"CRITICAL ERROR: Missing .env variables: {', '.join(missing_vars)}")
         sys.exit(1)
-        
+
     OWNER_ID = int(OWNER_ID_STR)
 except ValueError:
     print("CRITICAL ERROR: OWNER_ID must be a valid integer.")
     sys.exit(1)
 
-TIMEZONE = pytz.timezone('Asia/Kuala_Lumpur') 
+TIMEZONE = pytz.timezone('Asia/Kuala_Lumpur')
 BOT_START_TIME = datetime.datetime.now()
+DB_PATH = os.path.join(SCRIPT_DIR, 'tickets.db')
 
-START_HOUR = 21  
-END_HOUR = 18    
+START_HOUR = 21
+END_HOUR = 18
 
 LINKS_ENABLED = True
 PHOTOS_ENABLED = True
@@ -89,14 +99,23 @@ PROMO_TEXT = (
     "⬆️⬆️⬆️⬆️⬆️⬆️⬆️⬆️⬆️"
 )
 
+# limit = -1 means unlimited media/links per day
 TIER_CONFIG = {
-    'b': {'name': 'Biasa', 'code': 'B', 'price': 'Free', 'queue': 120, 'limit': 2, 'delete': 'own'},
-    'b+': {'name': 'Bos', 'code': 'B+', 'price': '50 Stars/bi-weekly', 'queue': 30, 'limit': 5, 'delete': 'own'},
-    'a': {'name': 'Along', 'code': 'A', 'price': '100 Stars/bi-weekly', 'queue': 15, 'limit': 10, 'delete': 'all'},
-    's': {'name': 'Sultan', 'code': 'S', 'price': '200 Stars/bi-weekly', 'queue': 0, 'limit': 15, 'delete': 'all'},
-    'c+': {'name': 'Club', 'code': 'C+', 'price': '200 Stars/month', 'queue': 0, 'limit': 10, 'delete': 'own'},
-    'c': {'name': 'Cepat Kaya', 'code': 'C', 'price': '100 Stars/bi-weekly', 'queue': 120, 'limit': 10, 'delete': 'own'} 
+    'b':  {'name': 'Biasa',      'code': 'B',  'price': 'Free',                     'queue': 120, 'limit': 2,  'delete': 'own', 'delete_cooldown': 60},
+    'b+': {'name': 'Bos',        'code': 'B+', 'price': '50 Stars/bi-weekly',       'queue': 30,  'limit': 5,  'delete': 'own', 'delete_cooldown': 60},
+    'a':  {'name': 'Along',      'code': 'A',  'price': '100 Stars/bi-weekly',      'queue': 15,  'limit': 10, 'delete': 'all', 'delete_cooldown': 60},
+    's':  {'name': 'Sultan',     'code': 'S',  'price': '200 Stars/bi-weekly',      'queue': 0,   'limit': 15, 'delete': 'all', 'delete_cooldown': 60},
+    'c+': {'name': 'Club',       'code': 'C+', 'price': '200 Stars/month',          'queue': 0,   'limit': 10, 'delete': 'own', 'delete_cooldown': 60},
+    'c':  {'name': 'Cepat Kaya', 'code': 'C',  'price': '100 Stars/bi-weekly',      'queue': 120, 'limit': 10, 'delete': 'own', 'delete_cooldown': 60},
+    'p':  {'name': 'Partner',    'code': 'P',  'price': 'Partner (Owner Assigned)', 'queue': 0,   'limit': -1, 'delete': 'own', 'delete_cooldown': 30}
 }
+
+PARTNER_MARKET_BLOCK_TEXT = (
+    "🤝 <b>Partner Account Notice</b>\n\n"
+    "Your account has <b>Partner</b> access, which grants you direct advertising rights in the <b>Main Channel</b>.\n"
+    "Partner accounts do not have posting access to the Marketplace channel.\n\n"
+    "Please send your advertisements directly through <b>@TapahConfessionBot</b>."
+)
 
 def format_duration(seconds: Union[int, float]) -> str:
     seconds = int(seconds)
@@ -139,6 +158,158 @@ pending_submissions: Dict[int, Dict[str, Any]] = {}
 action_states: Dict[int, str] = {}
 AWAITING_HELP_MESSAGE = 0
 
+# ==========================================
+# SHARED SQLITE DATABASE HELPERS (tickets.db)
+# ==========================================
+
+def get_shared_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_shared_db():
+    try:
+        with get_shared_db() as conn:
+            conn.execute("PRAGMA journal_mode = WAL;")
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS user_directory (
+                    user_id INTEGER PRIMARY KEY,
+                    user_name TEXT,
+                    username TEXT,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS post_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel_type TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    user_name TEXT NOT NULL,
+                    username TEXT,
+                    user_tier TEXT NOT NULL DEFAULT 'b',
+                    content_type TEXT NOT NULL,
+                    content TEXT,
+                    photo_file_id TEXT,
+                    is_partner INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    actioned_by INTEGER,
+                    actioned_by_name TEXT,
+                    action_taken TEXT,
+                    actioned_at REAL
+                );
+
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    user_id INTEGER PRIMARY KEY,
+                    user_name TEXT,
+                    username TEXT,
+                    tier TEXT NOT NULL,
+                    method TEXT NOT NULL,
+                    duration_days INTEGER NOT NULL,
+                    started_at REAL NOT NULL,
+                    expiry REAL NOT NULL
+                );
+            """)
+            conn.commit()
+    except Exception as e:
+        print(f"Shared DB Init Error: {e}")
+
+def upsert_user_directory(user):
+    if not user:
+        return
+    try:
+        uid = int(user.id)
+        first = getattr(user, 'first_name', '') or ''
+        last = getattr(user, 'last_name', '') or ''
+        full_name = f"{first} {last}".strip() or f"User {uid}"
+        username = getattr(user, 'username', None) or ''
+        with get_shared_db() as conn:
+            conn.execute(
+                "INSERT INTO user_directory (user_id, user_name, username, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET user_name = excluded.user_name, username = excluded.username, updated_at = excluded.updated_at",
+                (uid, full_name, username, time.time())
+            )
+            conn.commit()
+    except Exception as e:
+        print(f"User Directory Error: {e}")
+
+def record_post_log(channel_type: str, channel_id: str, message_id: int, job_info: Dict[str, Any], content_type: str, text_content: str = None):
+    try:
+        uid = int(job_info.get('user_id', 0))
+        uname = str(job_info.get('user_name', 'Unknown'))
+        username = job_info.get('username') or ''
+        tier = str(job_info.get('user_tier') or job_info.get('tier', 'b')).lower()
+        is_partner = 1 if tier == 'p' else 0
+        body = text_content if text_content is not None else (job_info.get('caption') or '')
+        photo_id = job_info.get('photo') if content_type == 'Photo' else None
+
+        with get_shared_db() as conn:
+            conn.execute(
+                "INSERT INTO post_logs (channel_type, channel_id, message_id, user_id, user_name, username, user_tier, content_type, content, photo_file_id, is_partner, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (channel_type, str(channel_id), int(message_id), uid, uname, username, tier, content_type, body, photo_id, is_partner, time.time())
+            )
+            conn.commit()
+    except Exception as e:
+        print(f"Post Log DB Error: {e}")
+
+def upsert_subscription_record(target_uid: int, tier_code: str, method: str, duration_days: int, started_at: float, expiry: float):
+    try:
+        with get_shared_db() as conn:
+            row = conn.execute("SELECT user_name, username FROM user_directory WHERE user_id = ?", (target_uid,)).fetchone()
+            u_name = row['user_name'] if row else ''
+            u_handle = row['username'] if row else ''
+            conn.execute(
+                "INSERT INTO subscriptions (user_id, user_name, username, tier, method, duration_days, started_at, expiry) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE subscriptions.user_name END, "
+                "username = CASE WHEN excluded.username != '' THEN excluded.username ELSE subscriptions.username END, "
+                "tier = excluded.tier, method = excluded.method, duration_days = excluded.duration_days, "
+                "started_at = excluded.started_at, expiry = excluded.expiry",
+                (target_uid, u_name, u_handle, tier_code, method, int(duration_days), started_at, expiry)
+            )
+            conn.commit()
+    except Exception as e:
+        print(f"Subscription DB Upsert Error: {e}")
+
+def delete_subscription_record(target_uid: int):
+    try:
+        with get_shared_db() as conn:
+            conn.execute("DELETE FROM subscriptions WHERE user_id = ?", (target_uid,))
+            conn.commit()
+    except Exception as e:
+        print(f"Subscription DB Delete Error: {e}")
+
+def sync_active_subscriptions_txt(target_uid: int, tier_code: str = None, expiry: float = None):
+    lines = []
+    if os.path.exists("active_subscriptions.txt"):
+        with open("active_subscriptions.txt", "r", encoding="utf-8") as f:
+            for line in f:
+                raw = line.strip()
+                if not raw or "," not in raw:
+                    continue
+                parts = raw.split(',')
+                if len(parts) >= 3 and parts[0].isdigit():
+                    if int(parts[0]) == target_uid:
+                        continue
+                    try:
+                        if float(parts[2]) > time.time():
+                            lines.append(f"{parts[0]},{parts[1]},{parts[2]}\n")
+                    except ValueError:
+                        continue
+    if tier_code is not None and expiry is not None:
+        lines.append(f"{target_uid},{tier_code},{expiry}\n")
+    with open("active_subscriptions.txt", "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+def get_ticket_keyboard():
+    if TICKET_APP_URL.startswith('https://'):
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎫 Open Support / Appeal Ticket", web_app=WebAppInfo(url=TICKET_APP_URL))]
+        ])
+    return None
+
 def load_banned_words() -> Set[str]:
     try:
         if os.path.exists("banned_words.txt"):
@@ -154,7 +325,7 @@ def load_banned_users() -> Dict[int, str]:
                 for line in f:
                     line = line.strip()
                     if not line or "," not in line: continue
-                    parts = line.split(',', 1) 
+                    parts = line.split(',', 1)
                     if parts[0].isdigit(): banned[int(parts[0])] = parts[1] if len(parts) > 1 else "No reason provided."
     except: pass
     return banned
@@ -166,7 +337,7 @@ def load_timeouts() -> Dict[int, Dict[str, Union[float, str]]]:
             with open("timeouts.txt", "r", encoding="utf-8") as f:
                 for line in f:
                     if "," in line:
-                        parts = line.strip().split(',', 2) 
+                        parts = line.strip().split(',', 2)
                         uid = int(parts[0])
                         timestamp = float(parts[1])
                         reason = parts[2] if len(parts) > 2 else "No reason provided."
@@ -207,21 +378,26 @@ def save_watched_users(watched_set: Set[int]):
             f.write(f"{uid}\n")
 
 def get_user_tier(uid: int) -> str:
-    if uid == OWNER_ID: return 's' 
+    if uid == OWNER_ID: return 's'
+    latest_tier = 'b'
     try:
         if os.path.exists("active_subscriptions.txt"):
             with open("active_subscriptions.txt", "r", encoding="utf-8") as f:
                 for line in f:
                     if line.strip() and "," in line:
-                        user_str, tier, expiry_str = line.strip().split(',')
-                        if int(user_str) == uid and float(expiry_str) > time.time(): 
+                        parts = line.strip().split(',')
+                        if len(parts) < 3: continue
+                        user_str, tier, expiry_str = parts[0], parts[1], parts[2]
+                        if int(user_str) == uid and float(expiry_str) > time.time():
                             t = tier.lower()
                             if t == 'tier1': t = 's'
                             elif t == 'tier2': t = 'a'
                             elif t == 'club': t = 'c+'
-                            if t in TIER_CONFIG: return t
+                            elif t == 'partner': t = 'p'
+                            if t in TIER_CONFIG:
+                                latest_tier = t
     except: pass
-    return 'b'
+    return latest_tier
 
 def load_agreed_users() -> Set[int]:
     try:
@@ -260,14 +436,14 @@ def save_persistent_queue(queue_list: list):
 def load_tier_times() -> Dict[str, datetime.datetime]:
     try:
         if os.path.exists("tier_times_market.json"):
-            with open("tier_times_market.json", "r") as f:
+            with open("tier_times_market.json", "r", encoding="utf-8") as f:
                 data = json.load(f)
                 return {k: datetime.datetime.fromtimestamp(v, TIMEZONE) for k, v in data.items()}
     except: pass
     return {}
 
 def save_tier_times(times_dict: Dict[str, datetime.datetime]):
-    with open("tier_times_market.json", "w") as f: json.dump({k: v.timestamp() for k, v in times_dict.items()}, f)
+    with open("tier_times_market.json", "w", encoding="utf-8") as f: json.dump({k: v.timestamp() for k, v in times_dict.items()}, f)
 
 def get_main_queue_counts():
     counts = {}
@@ -284,7 +460,7 @@ def get_main_queue_counts():
 def get_main_tier_times():
     try:
         if os.path.exists("tier_times_main.json"):
-            with open("tier_times_main.json", "r") as f:
+            with open("tier_times_main.json", "r", encoding="utf-8") as f:
                 tt = json.load(f)
                 return {k: datetime.datetime.fromtimestamp(v, TIMEZONE) for k, v in tt.items()}
     except: pass
@@ -294,7 +470,7 @@ def get_daily_usage(uid: int) -> int:
     today = datetime.datetime.now(TIMEZONE).strftime('%Y-%m-%d')
     try:
         if os.path.exists("daily_usage_shared.json"):
-            with open("daily_usage_shared.json", "r") as f:
+            with open("daily_usage_shared.json", "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if str(uid) in data and data[str(uid)]['date'] == today: return data[str(uid)]['count']
     except: pass
@@ -305,11 +481,11 @@ def increment_daily_usage(uid: int):
     data = {}
     try:
         if os.path.exists("daily_usage_shared.json"):
-            with open("daily_usage_shared.json", "r") as f: data = json.load(f)
+            with open("daily_usage_shared.json", "r", encoding="utf-8") as f: data = json.load(f)
     except: pass
     if str(uid) not in data or data[str(uid)]['date'] != today: data[str(uid)] = {'date': today, 'count': 0}
     data[str(uid)]['count'] += 1
-    with open("daily_usage_shared.json", "w") as f: json.dump(data, f)
+    with open("daily_usage_shared.json", "w", encoding="utf-8") as f: json.dump(data, f)
 
 def recalculate_queues(pq_list: list) -> list:
     now_tz = datetime.datetime.now(TIMEZONE)
@@ -409,12 +585,16 @@ async def notify_watched_user_post(bot, job_info: Dict[str, Any], content_type: 
         pass
 
 async def is_user_restricted(user_id: int, update: Update=None, context: ContextTypes.DEFAULT_TYPE=None) -> bool:
-    if is_owner_or_mod(user_id): return False 
+    if is_owner_or_mod(user_id): return False
+    ticket_markup = get_ticket_keyboard()
     banned = load_banned_users()
     if user_id in banned:
-        msg = f"🚫 You are permanently banned.\n<b>Reason:</b> {html.escape(banned[user_id])}"
-        if update: await update.message.reply_text(msg, parse_mode='HTML')
-        elif context: await context.bot.send_message(user_id, msg, parse_mode='HTML')
+        msg = (
+            f"🚫 You are permanently banned.\n<b>Reason:</b> {html.escape(banned[user_id])}\n\n"
+            f"🎫 <i>Need to submit an appeal or contact support? Tap the button below or send /ticket.</i>"
+        )
+        if update: await update.message.reply_text(msg, parse_mode='HTML', reply_markup=ticket_markup)
+        elif context: await context.bot.send_message(user_id, msg, parse_mode='HTML', reply_markup=ticket_markup)
         return True
     timeouts = load_timeouts()
     if user_id in timeouts:
@@ -422,9 +602,14 @@ async def is_user_restricted(user_id: int, update: Update=None, context: Context
         reason = timeouts[user_id]['reason']
         rem = expiry - time.time()
         if rem > 0:
-            msg = f"⏳ You are in timeout. Please wait another {format_duration(rem)}.\n<b>Reason:</b> {html.escape(reason)}\n\n💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>"
-            if update: await update.message.reply_text(msg, parse_mode='HTML')
-            elif context: await context.bot.send_message(user_id, msg, parse_mode='HTML')
+            msg = (
+                f"⏳ You are in timeout. Please wait another {format_duration(rem)}.\n"
+                f"<b>Reason:</b> {html.escape(reason)}\n\n"
+                f"💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>\n"
+                f"🎫 <i>To submit an appeal or open a support ticket, tap the button below or send /ticket.</i>"
+            )
+            if update: await update.message.reply_text(msg, parse_mode='HTML', reply_markup=ticket_markup)
+            elif context: await context.bot.send_message(user_id, msg, parse_mode='HTML', reply_markup=ticket_markup)
             return True
         else:
             del timeouts[user_id]
@@ -538,27 +723,34 @@ def get_main_menu(user_id: int):
             [InlineKeyboardButton("🛡️ Become Moderator", callback_data='req_mod')],
             [InlineKeyboardButton("🗑️ Clear My Queue", callback_data='menu_clear'), InlineKeyboardButton("❌ Close Menu", callback_data='menu_close')]
         ]
+    if TICKET_APP_URL.startswith('https://'):
+        btn_label = "✨ Dashboard & Tickets" if is_owner_or_mod(user_id) else "🎫 Support Tickets"
+        keyboard.insert(0, [InlineKeyboardButton(btn_label, web_app=WebAppInfo(url=TICKET_APP_URL))])
     return role_title, InlineKeyboardMarkup(keyboard)
 
 async def execute_post_text(bot, job_info):
     try:
         msg = await bot.send_message(chat_id=job_info['chat_id'], text=job_info['text'], read_timeout=20)
         append_post_history(msg.message_id, job_info['user_id'])
+        record_post_log('market', job_info['chat_id'], msg.message_id, job_info, 'Text', job_info['text'])
         await bot.send_message(chat_id=LOG_CHANNEL_ID, text=create_log_message(job_info, "Text", job_info['text']), parse_mode='HTML', read_timeout=20)
         await bot.send_message(chat_id=MOD_LOG_CHANNEL_ID, text=create_mod_log_message(job_info, "Text", job_info['text']), parse_mode='HTML', read_timeout=20)
         await notify_watched_user_post(bot, job_info, "Text", job_info['text'])
-    except: pass
+    except Exception as e:
+        print(f"Execute Post Text Error (Market): {e}")
 
 async def execute_post_photo(bot, job_info):
     try:
         msg = await bot.send_photo(chat_id=job_info['chat_id'], photo=job_info['photo'], caption=job_info['caption'], read_timeout=30)
         append_post_history(msg.message_id, job_info['user_id'])
+        record_post_log('market', job_info['chat_id'], msg.message_id, job_info, 'Photo', job_info.get('caption'))
         await bot.send_photo(chat_id=LOG_CHANNEL_ID, photo=job_info['photo'], caption=job_info['caption'])
         await bot.send_message(chat_id=LOG_CHANNEL_ID, text=create_log_message(job_info, "Photo"), parse_mode='HTML', read_timeout=30)
         await bot.send_photo(chat_id=MOD_LOG_CHANNEL_ID, photo=job_info['photo'], caption=job_info['caption'])
         await bot.send_message(chat_id=MOD_LOG_CHANNEL_ID, text=create_mod_log_message(job_info, "Photo"), parse_mode='HTML', read_timeout=30)
         await notify_watched_user_post(bot, job_info, "Photo", job_info.get('caption'))
-    except: pass
+    except Exception as e:
+        print(f"Execute Post Photo Error (Market): {e}")
 
 async def persistent_queue_worker(context: ContextTypes.DEFAULT_TYPE):
     pq = load_persistent_queue()
@@ -570,7 +762,7 @@ async def persistent_queue_worker(context: ContextTypes.DEFAULT_TYPE):
         if now_ts >= job['scheduled_time']: jobs_to_run.append(job)
         else: remaining_jobs.append(job)
     if jobs_to_run:
-        save_persistent_queue(remaining_jobs) 
+        save_persistent_queue(remaining_jobs)
         for job in jobs_to_run:
             if job['type'] == 'text': await execute_post_text(context.bot, job)
             else: await execute_post_photo(context.bot, job)
@@ -581,13 +773,18 @@ async def send_periodic_promo(context: ContextTypes.DEFAULT_TYPE):
         except: pass
 
 async def _schedule_post_direct(user, context: ContextTypes.DEFAULT_TYPE, submission: Dict[str, Any], target_chat_id: str):
+    upsert_user_directory(user)
     user_id = user.id
     is_privileged = is_owner_or_mod(user_id)
     if await is_user_restricted(user_id, context=context): return
 
+    current_tier = get_user_tier(user_id)
+    if current_tier == 'p' and not is_privileged:
+        await context.bot.send_message(user_id, PARTNER_MARKET_BLOCK_TEXT, parse_mode='HTML')
+        return
+
     post_type = submission['type']
     text_to_check = submission['text']
-    current_tier = get_user_tier(user_id)
     cfg = TIER_CONFIG[current_tier]
 
     has_media_or_link = (post_type == 'photo') or contains_link_text(text_to_check)
@@ -604,7 +801,7 @@ async def _schedule_post_direct(user, context: ContextTypes.DEFAULT_TYPE, submis
         await context.bot.send_message(user_id, "❌ Your message contains words that are not allowed.")
         return
 
-    if has_media_or_link and not is_privileged:
+    if has_media_or_link and not is_privileged and cfg['limit'] >= 0:
         usage = get_daily_usage(user_id)
         if usage >= cfg['limit']:
             await context.bot.send_message(user_id, f"❌ You have reached your combined daily limit of {cfg['limit']} images/links for your {cfg['name']} tier.")
@@ -617,19 +814,19 @@ async def _schedule_post_direct(user, context: ContextTypes.DEFAULT_TYPE, submis
     tier_times = load_tier_times()
     ad_last = tier_times.get('ad_global', now_tz)
     if ad_last < now_tz: ad_last = now_tz
-    
+
     if current_tier in ['c', 's'] or is_privileged:
         queue_start = max(now_tz, now_tz + datetime.timedelta(seconds=base_delay))
         queue_duration = 0
     else:
         queue_start = max(now_tz, ad_last, now_tz + datetime.timedelta(seconds=base_delay))
-        queue_duration = 120 
+        queue_duration = 120
 
     scheduled_time = queue_start + datetime.timedelta(seconds=queue_duration)
     tier_times['ad_global'] = scheduled_time
     save_tier_times(tier_times)
     final_delay = (scheduled_time - now_tz).total_seconds()
-    
+
     new_job = {
         'job_id': f"{time.time()}_{user.id}",
         'scheduled_time': scheduled_time.timestamp(),
@@ -641,18 +838,19 @@ async def _schedule_post_direct(user, context: ContextTypes.DEFAULT_TYPE, submis
         'category': 'Advertisement',
         'type': post_type,
         'tier': 'ad',
+        'user_tier': current_tier,
         'text': text_to_check if post_type == 'text' else None,
         'photo': submission['photo'] if post_type == 'photo' else None,
         'caption': text_to_check if post_type == 'photo' else None
     }
-    
+
     pq = load_persistent_queue()
     queue_count = len(pq)
     pq.append(new_job)
     save_persistent_queue(pq)
 
     if base_delay == 0 and final_delay <= 0:
-        await context.bot.send_message(user_id, f"✅ Advertisement sent instantly via tier bypass!")
+        await context.bot.send_message(user_id, "✅ Advertisement sent instantly via tier bypass!")
     elif base_delay == 0 and final_delay > 0:
         est_time_str = scheduled_time.strftime('%I:%M %p')
         await context.bot.send_message(
@@ -670,12 +868,13 @@ async def _schedule_post_direct(user, context: ContextTypes.DEFAULT_TYPE, submis
 async def handle_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.from_user: return
     user = update.message.from_user
+    upsert_user_directory(user)
     user_id = user.id
     if user_id not in load_agreed_users() and not is_owner(user_id):
         await update.message.reply_text(TNC_TEXT, reply_markup=get_tnc_keyboard())
         return
     if await is_user_restricted(user.id, update): return
-    
+
     target_chat = None
     msg_id = None
     if hasattr(update.message, 'forward_origin') and update.message.forward_origin:
@@ -686,14 +885,14 @@ async def handle_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif update.message.forward_from_chat:
         target_chat = str(update.message.forward_from_chat.id)
         msg_id = update.message.forward_from_message_id
-        
+
     if not target_chat or not msg_id: return
 
     if target_chat == str(AD_CHANNEL_ID) or f"@{AD_CHANNEL_ID.lstrip('@')}" == target_chat:
         is_privileged = is_owner_or_mod(user_id)
         now = datetime.datetime.now()
         post_record = query_post_history(msg_id)
-        
+
         if post_record['user_id'] is None:
             await update.message.reply_text("❌ <b>Action Rejected</b>\nThis message cannot be deleted by the bot because it was either posted manually by an Admin or it is too old.", parse_mode='HTML')
             return
@@ -706,9 +905,10 @@ async def handle_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         if not is_privileged:
+            del_cd = cfg.get('delete_cooldown', 60)
             last_del = user_delete_cooldowns.get(user_id)
-            if last_del and (now - last_del).total_seconds() < 60:
-                rem = 60 - (now - last_del).total_seconds()
+            if last_del and (now - last_del).total_seconds() < del_cd:
+                rem = del_cd - (now - last_del).total_seconds()
                 await update.message.reply_text(f"⏳ Please wait {format_duration(rem)} before deleting again.")
                 return
 
@@ -716,18 +916,18 @@ async def handle_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.delete_message(chat_id=AD_CHANNEL_ID, message_id=msg_id)
             if not is_privileged: user_delete_cooldowns[user_id] = now
             await update.message.reply_text("🗑 Message successfully deleted from channel.")
-            
+
             content = update.message.text or update.message.caption or "[Media with no caption]"
             raw_username = user.username
             display_username = f"@{html.escape(raw_username)}" if raw_username else "Not available"
             safe_user = html.escape(str(user.first_name))
             safe_uid = html.escape(str(user_id))
             safe_content = html.escape(content)
-            
-            owner_log_txt = f"🗑 <b>DELETION LOG</b>\n*By:* {safe_user} (<code>{safe_uid}</code>)\n*Username:* {display_username}\n*Msg ID:* <code>{msg_id}</code>\n*Original Content:*\n{safe_content}"
+
+            owner_log_txt = f"🗑 <b>DELETION LOG (Marketplace)</b>\n<b>By:</b> {safe_user} (<code>{safe_uid}</code>)\n<b>Username:</b> {display_username}\n<b>Msg ID:</b> <code>{msg_id}</code>\n<b>Original Content:</b>\n{safe_content}"
             await context.bot.send_message(chat_id=LOG_CHANNEL_ID, text=owner_log_txt, parse_mode='HTML')
 
-            mod_log_txt = f"🗑 <b>DELETION LOG (Moderator View)</b>\n*By User ID:* <code>{safe_uid}</code>\n*Msg ID:* <code>{msg_id}</code>\n*Original Content:*\n{safe_content}"
+            mod_log_txt = f"🗑 <b>DELETION LOG (Marketplace - Moderator View)</b>\n<b>By User ID:</b> <code>{safe_uid}</code>\n<b>Msg ID:</b> <code>{msg_id}</code>\n<b>Original Content:</b>\n{safe_content}"
             await context.bot.send_message(chat_id=MOD_LOG_CHANNEL_ID, text=mod_log_txt, parse_mode='HTML')
         except Exception as e: await update.message.reply_text(f"❌ Could not delete: {e}")
 
@@ -866,14 +1066,14 @@ async def ban_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
         banned[target] = reason
         with open("banned_users.txt", "w", encoding="utf-8") as f:
             for u, r in banned.items(): f.write(f"{u},{r}\n")
-            
+
         pq = load_persistent_queue()
         original_len = len(pq)
         pq = [j for j in pq if j['user_id'] != target]
         pq = recalculate_queues(pq)
         save_persistent_queue(pq)
         cleared_count = original_len - len(pq)
-            
+
         await update.message.reply_text(f"🚫 User <code>{target}</code> banned.\n<b>Reason:</b> {html.escape(reason)}\n🗑 <b>Cleared {cleared_count} pending ads.</b>", parse_mode='HTML')
         await log_admin_action(context, "Ban", user, target, f"{reason} (Cleared {cleared_count} ads)")
         return True
@@ -903,25 +1103,31 @@ async def timeout_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
         minutes = int(context.args[1])
         reason = " ".join(context.args[2:]) if len(context.args) > 2 else "No reason provided."
         expiry_time = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
-        
+
         timeouts = load_timeouts()
         timeouts[target_id] = {'expiry': expiry_time.timestamp(), 'reason': reason}
         save_timeouts_to_disk(timeouts)
-        
+
         pq = load_persistent_queue()
         original_len = len(pq)
         pq = [j for j in pq if j['user_id'] != target_id]
         pq = recalculate_queues(pq)
         save_persistent_queue(pq)
         cleared_count = original_len - len(pq)
-        
+
         duration_str = format_duration(minutes * 60)
         await update.message.reply_text(f"⏳ User <code>{target_id}</code> timed out for {duration_str}.\n🗑 <b>Cleared {cleared_count} pending ads.</b>", parse_mode='HTML')
         try:
             await context.bot.send_message(
                 chat_id=target_id,
-                text=f"📢 <b>Timeout Notice</b>\nYou have been timed out for {duration_str}.\n<b>Reason:</b> {html.escape(reason)}\n\n💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>",
-                parse_mode='HTML'
+                text=(
+                    f"📢 <b>Timeout Notice</b>\nYou have been timed out for {duration_str}.\n"
+                    f"<b>Reason:</b> {html.escape(reason)}\n\n"
+                    f"💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>\n"
+                    f"🎫 <i>If you believe this was a mistake, tap the button below or send /ticket to submit an appeal.</i>"
+                ),
+                parse_mode='HTML',
+                reply_markup=get_ticket_keyboard()
             )
         except: pass
         await log_admin_action(context, "Timeout", user, target_id, f"{reason} (Cleared {cleared_count} ads)", duration_str)
@@ -994,14 +1200,31 @@ async def gift_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         target_uid = int(context.args[0])
         tier_code = context.args[1].lower()
         days = int(context.args[2])
-        if tier_code not in TIER_CONFIG or tier_code == 'b': return False
+        if tier_code == 'partner': tier_code = 'p'
+        if tier_code not in TIER_CONFIG or tier_code == 'b' or days <= 0: return False
         now = time.time()
         expiry = now + (days * 86400)
-        with open("active_subscriptions.txt", "a", encoding="utf-8") as f: f.write(f"{target_uid},{tier_code},{expiry}\n")
+        method = 'Partner' if tier_code == 'p' else 'Gift'
+
+        sync_active_subscriptions_txt(target_uid, tier_code, expiry)
+        upsert_subscription_record(target_uid, tier_code, method, days, now, expiry)
+
         tier_name = TIER_CONFIG[tier_code]['name']
-        await update.message.reply_text(f"🎁 Successfully gifted <b>{tier_name}</b> ({days} days) to user <code>{target_uid}</code>!", parse_mode='HTML')
-        await log_admin_action(context, "Gift Subscription", update.message.from_user, target_uid, f"Gifted {tier_name}", f"{days} days")
-        try: await context.bot.send_message(chat_id=target_uid, text=f"🎁 <b>You've received a gift!</b>\nThe Developer has granted you <b>{tier_name}</b> access for {days} days.", parse_mode='HTML')
+        await update.message.reply_text(f"🎁 Successfully granted <b>{tier_name} ({TIER_CONFIG[tier_code]['code']})</b> ({days} days) to user <code>{target_uid}</code>!", parse_mode='HTML')
+        await log_admin_action(context, "Grant Subscription", update.message.from_user, target_uid, f"Granted {tier_name} ({method})", f"{days} days")
+        try:
+            if tier_code == 'p':
+                await context.bot.send_message(
+                    chat_id=target_uid,
+                    text=f"🤝 <b>Partner Access Activated!</b>\nThe Developer has granted you <b>Partner</b> access for {days} days. Please advertise directly in the Main Channel via @TapahConfessionBot.",
+                    parse_mode='HTML'
+                )
+            else:
+                await context.bot.send_message(
+                    chat_id=target_uid,
+                    text=f"🎁 <b>You've received a gift!</b>\nThe Developer has granted you <b>{tier_name}</b> access for {days} days.",
+                    parse_mode='HTML'
+                )
         except: pass
         return True
     except: return False
@@ -1012,16 +1235,17 @@ async def revoke_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE
         target_uid = int(context.args[0])
         reason = " ".join(context.args[1:]) if len(context.args) > 1 else "No reason provided"
         revoked = False
-        remaining_lines = []
         if os.path.exists("active_subscriptions.txt"):
             with open("active_subscriptions.txt", "r", encoding="utf-8") as f:
                 for line in f:
                     if line.strip() and "," in line:
-                        u_id, tier, expiry = line.strip().split(',')
-                        if int(u_id) == target_uid: revoked = True
-                        else: remaining_lines.append(line)
+                        parts = line.strip().split(',')
+                        if parts[0].isdigit() and int(parts[0]) == target_uid:
+                            revoked = True
+                            break
         if revoked:
-            with open("active_subscriptions.txt", "w", encoding="utf-8") as f: f.writelines(remaining_lines)
+            sync_active_subscriptions_txt(target_uid, None, None)
+            delete_subscription_record(target_uid)
             await update.message.reply_text(f"✅ Subscription for user <code>{target_uid}</code> has been REVOKED.", parse_mode='HTML')
             await log_admin_action(context, "Revoke Subscription", update.message.from_user, target_uid, reason)
             try: await context.bot.send_message(chat_id=target_uid, text=f"⚠️ <b>Subscription Revoked</b>\nYour subscription has been revoked by the Developer.\n<b>Reason:</b> {html.escape(reason)}", parse_mode='HTML')
@@ -1030,11 +1254,25 @@ async def revoke_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE
         else: return False
     except: return False
 
+async def ticket_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.from_user: return
+    upsert_user_directory(update.message.from_user)
+    markup = get_ticket_keyboard()
+    if not markup:
+        await update.message.reply_text("❌ Support Ticket Mini App is not configured yet.")
+        return
+    await update.message.reply_text(
+        "🎫 <b>Support & Appeal Tickets</b>\n\nTap the button below to open the ticket desk, check your existing tickets, or submit a new issue/appeal:",
+        parse_mode='HTML',
+        reply_markup=markup
+    )
+
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.message.from_user.id
     if is_owner(user_id):
         help_text = (
             "🛠️ <b>Dev Commands:</b>\n"
+            "/ticket - Open Dashboard & Ticket Mini App\n"
             "/addadmin &lt;id&gt;\n/removeadmin &lt;id&gt;\n"
             "/addmod &lt;id&gt;\n/removemod &lt;id&gt;\n"
             "/watch &lt;id&gt;\n/unwatch &lt;id&gt;\n/watchlist\n"
@@ -1042,7 +1280,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/timeout &lt;id&gt; &lt;mins&gt; [reason]\n/untimeout &lt;id&gt;\n"
             "/addban &lt;word&gt;\n/removeban &lt;word&gt;\n"
             "/settime &lt;start&gt; &lt;end&gt;\n"
-            "/gift &lt;id&gt; &lt;tier&gt; &lt;days&gt;\n/revoke &lt;id&gt; &lt;reason&gt;\n"
+            "/gift &lt;id&gt; &lt;b+/a/s/c+/c/p&gt; &lt;days&gt;\n/revoke &lt;id&gt; &lt;reason&gt;\n"
             "/clearqueue\n/clearallqueue\n"
             "/broadcast &lt;msg&gt;\n/msg &lt;id&gt; &lt;msg&gt;"
         )
@@ -1051,6 +1289,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif is_owner_or_admin(user_id):
         help_text = (
             "🛠️ <b>Admin Commands:</b>\n"
+            "/ticket - Open Dashboard & Ticket Mini App\n"
             "/addmod &lt;id&gt;\n/removemod &lt;id&gt;\n"
             "/ban &lt;id&gt; [reason]\n/unban &lt;id&gt;\n"
             "/timeout &lt;id&gt; &lt;mins&gt; [reason]\n/untimeout &lt;id&gt;\n"
@@ -1062,6 +1301,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif is_owner_or_mod(user_id):
         help_text = (
             "🛠️ <b>Moderator Commands:</b>\n"
+            "/ticket - Open Dashboard & Ticket Mini App\n"
             "/timeout &lt;id&gt; &lt;mins&gt; [reason]\n"
             "/untimeout &lt;id&gt;\n"
             "/clearqueue\n/clearallqueue"
@@ -1093,6 +1333,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.from_user: return
+    upsert_user_directory(update.message.from_user)
     user_id = update.message.from_user.id
     if user_id not in load_agreed_users() and not is_owner(user_id):
         await update.message.reply_text(TNC_TEXT, reply_markup=get_tnc_keyboard())
@@ -1100,7 +1341,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await is_user_restricted(user_id, update): return
     save_user(user_id)
     if user_id in action_states: del action_states[user_id]
-    
+
     role_title, reply_markup = get_main_menu(user_id)
     greeting = f"👋 Hello! (Role: {role_title})\n\n" if role_title != "User" else "👋 Hello!\n\n"
     await update.message.reply_text(
@@ -1110,7 +1351,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer() 
+    await query.answer()
+    upsert_user_directory(query.from_user)
     user_id = query.from_user.id
 
     if query.data == 'req_mod':
@@ -1145,29 +1387,34 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     if query.data == 'submit_ad':
+        if get_user_tier(user_id) == 'p' and not is_owner_or_mod(user_id):
+            if user_id in pending_submissions: del pending_submissions[user_id]
+            await query.edit_message_text(PARTNER_MARKET_BLOCK_TEXT, parse_mode='HTML')
+            return
+
         submission = pending_submissions.get(user_id)
         if not submission:
             await query.edit_message_text("❌ Session expired. Please send your message again.")
             return
-        
+
         has_photo = submission['type'] == 'photo'
         text_content = submission['text']
-        
+
         text_nospace = text_content.replace(' ', '').replace('-', '')
         phone_pattern = r'(\+?6?01\d{8,9})'
         has_phone = bool(re.search(phone_pattern, text_nospace))
         has_link = contains_link_text(text_content)
         has_username = '@' in text_content
-        
+
         if not (has_photo or has_phone or has_link or has_username):
             await query.edit_message_text(
-                "❌ <b>Advertisement Rejected</b>\n\nAds MUST contain at least one of the following:\n- A photo\n- A web link\n- A phone number\n- A Telegram username (@)\n\nPlease edit your message and try again.", 
+                "❌ <b>Advertisement Rejected</b>\n\nAds MUST contain at least one of the following:\n- A photo\n- A web link\n- A phone number\n- A Telegram username (@)\n\nPlease edit your message and try again.",
                 parse_mode='HTML'
             )
             del pending_submissions[user_id]
             return
-            
-        await query.edit_message_text(f"✅ Processing Advertisement...")
+
+        await query.edit_message_text("✅ Processing Advertisement...")
         await _schedule_post_direct(query.from_user, context, submission, AD_CHANNEL_ID)
         del pending_submissions[user_id]
         return
@@ -1201,7 +1448,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif query.data == 'menu_guide':
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data='menu_back')]])
         await query.edit_message_text(text=GUIDE_TEXT, parse_mode='HTML', reply_markup=markup)
-        
+
     elif query.data == 'menu_clear':
         pq = load_persistent_queue()
         original_len = len(pq)
@@ -1210,35 +1457,43 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         save_persistent_queue(pq)
         count = original_len - len(pq)
         await query.edit_message_text(text=f"✅ Cleared {count} of your pending ads from the queue.")
-        
+
     elif query.data == 'menu_clear_global':
         if not is_owner_or_mod(user_id): return
         save_persistent_queue([])
         save_tier_times({})
         await query.edit_message_text(text="✅ Master Ad Queue has been cleared.")
-        
+
     elif query.data == 'menu_close':
         if user_id in action_states: del action_states[user_id]
         await query.edit_message_text(text="👋 Menu closed. Send a message or photo to advertise.")
-        
+
     elif query.data == 'menu_matrix':
         txt = "📊 <b>Tier Matrix (Marketplace)</b>\n\n"
         for t_code, cfg in TIER_CONFIG.items():
+            if t_code == 'p': continue
             queue_str = "Instant" if (t_code == 'c' or t_code == 's') else "120s (Global)"
-            txt += f"<b>Tier: {cfg['name']} ({cfg['code']})</b>\n• {cfg['price']}\n• Queue: {queue_str}\n• Image/Link Limit: {cfg['limit']}/day\n• Deletion: {cfg['delete'].title()} posts\n\n"
+            limit_str = "Unlimited" if cfg['limit'] < 0 else f"{cfg['limit']}/day"
+            txt += f"<b>Tier: {cfg['name']} ({cfg['code']})</b>\n• {cfg['price']}\n• Queue: {queue_str}\n• Image/Link Limit: {limit_str}\n• Deletion: {cfg['delete'].title()} posts\n\n"
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data='menu_my_status')]])
         await query.edit_message_text(text=txt, parse_mode='HTML', reply_markup=markup)
 
     elif query.data == 'menu_my_status':
         tier = get_user_tier(user_id)
         cfg = TIER_CONFIG[tier]
-        queue_text = "Instant (No Queue)" if tier in ['c', 's'] else "120 seconds (Fixed Global)"
+        if tier == 'p':
+            queue_text = "Main Channel Only (No Marketplace Access)"
+        elif tier in ['c', 's']:
+            queue_text = "Instant (No Queue)"
+        else:
+            queue_text = "120 seconds (Fixed Global)"
+        limit_text = "Unlimited" if cfg['limit'] < 0 else f"{cfg['limit']} items/day"
         txt = (
             f"👤 <b>Runtime Profile Audit</b>\n\n"
             f"🎫 <b>Owned Access Tier:</b> <code>{cfg['name']} ({cfg['code']})</code>\n\n"
             f"📊 <b>Active Tier Privileges:</b>\n"
             f"• Market Queue Duration: <code>{queue_text}</code>\n"
-            f"• Daily Image/Link Limit: <code>{cfg['limit']} items/day</code>\n"
+            f"• Daily Image/Link Limit: <code>{limit_text}</code>\n"
             f"• Deletion Access: <code>{cfg['delete'].title()} posts</code>"
         )
         markup = InlineKeyboardMarkup([
@@ -1252,24 +1507,29 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             tier = get_user_tier(user_id)
             cfg = TIER_CONFIG[tier]
             usage = get_daily_usage(user_id)
-            rem_limit = cfg['limit'] - usage
+            rem_text = "Unlimited" if cfg['limit'] < 0 else f"{max(0, cfg['limit'] - usage)} / {cfg['limit']}"
             sub_end = "Lifetime (Free)"
             if tier != 'b':
                 try:
-                    with open("active_subscriptions.txt", "r") as f:
+                    with open("active_subscriptions.txt", "r", encoding="utf-8") as f:
                         for line in f:
                             parts = line.strip().split(',')
-                            if len(parts) == 3 and int(parts[0]) == user_id:
+                            if len(parts) >= 3 and int(parts[0]) == user_id and float(parts[2]) > time.time():
                                 sub_end = datetime.datetime.fromtimestamp(float(parts[2]), TIMEZONE).strftime('%Y-%m-%d %I:%M %p')
                 except: pass
-            
-            queue_str = "Instant" if tier in ['c', 's'] else "120 seconds (Global)"
-            
+
+            if tier == 'p':
+                queue_str = "Main Channel Only (Use @TapahConfessionBot)"
+            elif tier in ['c', 's']:
+                queue_str = "Instant"
+            else:
+                queue_str = "120 seconds (Global)"
+
             txt = (
                 f"👤 <b>Your Status Insights</b>\n\n"
                 f"🎫 <b>Tier:</b> {cfg['name']} ({cfg['code']})\n"
                 f"⏳ <b>Your Market Queue:</b> {queue_str}\n"
-                f"🖼️ <b>Daily Image/Link Remaining:</b> {max(0, rem_limit)} / {cfg['limit']}\n"
+                f"🖼️ <b>Daily Image/Link Remaining:</b> {rem_text}\n"
                 f"📅 <b>Subscription Ends:</b> {sub_end}\n"
             )
             markup = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data='menu_back')]])
@@ -1281,15 +1541,15 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         tier_times = load_tier_times()
         now_tz = datetime.datetime.now(TIMEZONE)
-        
+
         lines = ["📈 <b>Queue Insights (Current Wait Times)</b>\n"]
-        
+
         main_counts = get_main_queue_counts()
         main_times = get_main_tier_times()
-        
+
         lines.append("<b>-- CONFESSIONS --</b>")
         for tier_code, cfg in TIER_CONFIG.items():
-            if tier_code == 'c': continue 
+            if tier_code == 'c': continue
             count = main_counts.get(tier_code, 0)
             if cfg['queue'] == 0:
                 lines.append(f"• <b>{cfg['name']}:</b> Instant ({count} queuing)")
@@ -1298,19 +1558,19 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
                 wait_sec = max(0, (last_scheduled - now_tz).total_seconds())
                 tier_wait = wait_sec + cfg['queue']
                 lines.append(f"• <b>{cfg['name']}:</b> {format_duration(tier_wait)} ({count} queuing)")
-        
+
         lines.append("\n<b>-- ADVERTISEMENTS --</b>")
         ad_last_scheduled = tier_times.get('ad_global', now_tz)
         ad_wait_sec = max(0, (ad_last_scheduled - now_tz).total_seconds())
         ad_wait = ad_wait_sec + 120
         lines.append(f"• <b>Marketplace Ads:</b> {format_duration(ad_wait)} ({ad_count} queuing)")
-        
+
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data='menu_back')]])
         await query.edit_message_text(text="\n".join(lines), parse_mode='HTML', reply_markup=markup)
 
     elif query.data == 'menu_stats':
         if not is_owner(user_id): return
-        uptime_str = str(datetime.datetime.now() - BOT_START_TIME).split('.')[0] 
+        uptime_str = str(datetime.datetime.now() - BOT_START_TIME).split('.')[0]
         msg = (
             f"📊 <b>Market Bot Statistics</b>\n\n"
             f"👥 <b>Total Users:</b> <code>{len(load_known_users())}</code>\n"
@@ -1339,7 +1599,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("◀️ Back", callback_data='menu_back')]])
         await query.edit_message_text(text=msg, parse_mode='HTML', reply_markup=markup)
-        
+
     elif query.data == 'menu_toggle_links':
         if not is_owner(user_id): return
         global LINKS_ENABLED
@@ -1440,7 +1700,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif query.data.startswith('trig_'):
         owner_only_actions = ['trig_addmod', 'trig_rmmod', 'trig_settime', 'trig_gift', 'trig_revoke', 'trig_addadmin', 'trig_rmadmin', 'trig_watch', 'trig_unwatch']
         admin_only_actions = ['trig_ban', 'trig_unban', 'trig_addword', 'trig_rmword']
-        
+
         if query.data in owner_only_actions and not is_owner(user_id):
             await query.edit_message_text("❌ Only the Owner/Developer can perform this action.")
             return
@@ -1463,7 +1723,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             'trig_addword': "➕ <b>Add Banned Word</b>\nPlease send the word you want to ban.\n<i>Example:</i> <code>badword</code>",
             'trig_rmword': "➖ <b>Remove Banned Word</b>\nPlease send the word you want to unban.\n<i>Example:</i> <code>badword</code>",
             'trig_settime': "✏️ <b>Set Active Time</b>\nPlease send the Start and End hours (24h format).\n<i>Example for 9PM to 6PM:</i> <code>21 18</code>",
-            'trig_gift': "🎁 <b>Gift Subscription</b>\nPlease send the target User ID, Tier Code, and Days.\n<i>Example:</i> <code>123456789 b+ 14</code>",
+            'trig_gift': "🎁 <b>Grant Subscription / Partner</b>\nPlease send the target User ID, Tier Code (<code>b+</code>, <code>a</code>, <code>s</code>, <code>c+</code>, <code>c</code>, or <code>p</code> for Partner), and Days.\n<i>Example:</i> <code>123456789 p 30</code>",
             'trig_revoke': "❌ <b>Revoke Subscription</b>\nPlease send the User ID and Reason.\n<i>Example:</i> <code>123456789 Rule violation</code>"
         }
         cancel_markup = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data='menu_back')]])
@@ -1471,19 +1731,20 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.from_user: return
+    upsert_user_directory(update.message.from_user)
     user_id = update.message.from_user.id
     if user_id not in load_agreed_users() and not is_owner(user_id):
         await update.message.reply_text(TNC_TEXT, reply_markup=get_tnc_keyboard())
         return
 
     text_stripped = update.message.text.strip()
-    
+
     if is_owner_or_mod(user_id):
         test_text = text_stripped
         if test_text.startswith('/'): test_text = test_text[1:]
         parts = test_text.split()
         first_word = parts[0].lower() if parts else ""
-        
+
         admin_commands = {
             'timeout': timeout_user, 'untimeout': remove_timeout, 'ban': ban_user, 'unban': unban_user,
             'addmod': add_mod, 'removemod': remove_mod, 'addadmin': add_admin, 'removeadmin': remove_admin,
@@ -1517,7 +1778,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif state == 'trig_settime': success = await set_time(update, context)
         elif state == 'trig_gift': success = await gift_subscription(update, context)
         elif state == 'trig_revoke': success = await revoke_subscription(update, context)
-            
+
         if success: del action_states[user_id]
         return
 
@@ -1532,9 +1793,20 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pq = [j for j in pq if j['user_id'] != user_id]
             pq = recalculate_queues(pq)
             save_persistent_queue(pq)
-            
+
             await update.message.reply_text(f"⚠️ <b>Timeout Applied (1 Minute)</b>\n\nYou typed 'delete'. To delete a post, you must forward the actual message from the channel here.\n\n{GUIDE_TEXT}", parse_mode='HTML')
-            try: await context.bot.send_message(chat_id=user_id, text=f"📢 <b>Timeout Notice</b>\nYou have been timed out for 1 minute.\n<b>Reason:</b> Invalid deletion attempt.\n\n💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>", parse_mode='HTML')
+            try:
+                await context.bot.send_message(
+                    chat_id=user_id,
+                    text=(
+                        f"📢 <b>Timeout Notice</b>\nYou have been timed out for 1 minute.\n"
+                        f"<b>Reason:</b> Invalid deletion attempt.\n\n"
+                        f"💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>\n"
+                        f"🎫 <i>Need help or want to appeal? Tap the button below or send /ticket.</i>"
+                    ),
+                    parse_mode='HTML',
+                    reply_markup=get_ticket_keyboard()
+                )
             except: pass
             await log_admin_action(context, "Timeout (Auto)", "System", user_id, "Invalid deletion attempt ('delete')", "1 minute")
             return
@@ -1542,12 +1814,17 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("To delete a post, you need to forward the message from the channel. Just typing 'delete' does not work.")
             return
 
+    if get_user_tier(user_id) == 'p' and not is_owner_or_mod(user_id):
+        await update.message.reply_text(PARTNER_MARKET_BLOCK_TEXT, parse_mode='HTML')
+        return
+
     pending_submissions[user_id] = {'type': 'text', 'text': text_stripped, 'photo': None}
     keyboard = [[InlineKeyboardButton("🛒 Submit as Advertisement", callback_data="submit_ad")], [InlineKeyboardButton("❌ Cancel", callback_data="submit_cancel")]]
     await update.message.reply_text("Where would you like to post this?", reply_markup=InlineKeyboardMarkup(keyboard))
 
 async def handle_photo_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.from_user: return
+    upsert_user_directory(update.message.from_user)
     user_id = update.message.from_user.id
     if user_id not in load_agreed_users() and not is_owner(user_id):
         await update.message.reply_text(TNC_TEXT, reply_markup=get_tnc_keyboard())
@@ -1555,6 +1832,10 @@ async def handle_photo_input(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if user_id in action_states:
         await update.message.reply_text("❌ Action cancelled. I was expecting text for the command.")
         del action_states[user_id]
+        return
+
+    if get_user_tier(user_id) == 'p' and not is_owner_or_mod(user_id):
+        await update.message.reply_text(PARTNER_MARKET_BLOCK_TEXT, parse_mode='HTML')
         return
 
     text_stripped = update.message.caption.strip() if update.message.caption else ""
@@ -1572,12 +1853,13 @@ async def post_init(application: Application):
     except: pass
 
 def main():
+    init_shared_db()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     application = ApplicationBuilder().token(TOKEN).post_init(post_init).read_timeout(30).connect_timeout(30).build()
-    
+
     application.job_queue.run_repeating(persistent_queue_worker, interval=5, first=5)
-    
+
     # CALCULATE EXACT TIME TO NEXT EVEN HOUR FOR 2-HOUR PROMO TICK
     now = datetime.datetime.now(TIMEZONE)
     hours_to_add = 2 - (now.hour % 2)
@@ -1586,12 +1868,12 @@ def main():
         next_promo_time = now.replace(hour=0, minute=0, second=0, microsecond=0) + datetime.timedelta(days=1)
     else:
         next_promo_time = now.replace(hour=next_hour, minute=0, second=0, microsecond=0)
-        
+
     application.job_queue.run_repeating(send_periodic_promo, interval=7200, first=next_promo_time)
-    
+
     application.add_error_handler(error_handler)
-    
-    for cmd, func in [("start", start), ("cancel", cancel), ("settime", set_time), ("broadcast", broadcast), ("ban", ban_user), ("unban", unban_user), ("addmod", add_mod), ("removemod", remove_mod), ("watch", watch_user), ("unwatch", unwatch_user), ("watchlist", list_watched_users), ("timeout", timeout_user), ("untimeout", remove_timeout), ("addban", add_banned_word), ("removeban", remove_banned_word), ("revoke", revoke_subscription), ("gift", gift_subscription), ("clearqueue", clear_queue), ("clearallqueue", clear_all_queue), ("msg", msg_user)]:
+
+    for cmd, func in [("start", start), ("ticket", ticket_command), ("cancel", cancel), ("settime", set_time), ("broadcast", broadcast), ("ban", ban_user), ("unban", unban_user), ("addmod", add_mod), ("removemod", remove_mod), ("addadmin", add_admin), ("removeadmin", remove_admin), ("watch", watch_user), ("unwatch", unwatch_user), ("watchlist", list_watched_users), ("timeout", timeout_user), ("untimeout", remove_timeout), ("addban", add_banned_word), ("removeban", remove_banned_word), ("revoke", revoke_subscription), ("gift", gift_subscription), ("clearqueue", clear_queue), ("clearallqueue", clear_all_queue), ("msg", msg_user)]:
         application.add_handler(CommandHandler(cmd, func))
 
     application.add_handler(ConversationHandler(
