@@ -1,0 +1,2196 @@
+import os
+import sys
+import hmac
+import hashlib
+import json
+import time
+import uuid
+import sqlite3
+import datetime
+import threading
+import urllib.parse
+import html
+from functools import wraps
+from typing import Optional, Dict, Any, Set, List, Union
+
+import httpx
+import pytz
+from flask import Flask, request, jsonify, send_from_directory, abort, Response
+from waitress import serve
+
+# Lock working directory to /root/ConfessionBot so shared .env and data files are found
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+os.chdir(SCRIPT_DIR)
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(dotenv_path=os.path.join(SCRIPT_DIR, '.env'))
+except ImportError:
+    pass
+
+BOT_TOKEN = (os.environ.get('BOT_TOKEN') or '').strip()
+MARKET_BOT_TOKEN = (os.environ.get('MARKET_BOT_TOKEN') or '').strip()
+OWNER_ID_STR = (os.environ.get('OWNER_ID') or '').strip()
+TICKET_APP_URL = (os.environ.get('TICKET_APP_URL') or '').strip().rstrip('/')
+TICKET_APP_PORT = int(os.environ.get('TICKET_APP_PORT', '5050'))
+SUB_BOT_URL = (os.environ.get('SUB_BOT_URL') or 'https://t.me/').strip()
+CHANNEL_ID = (os.environ.get('CHANNEL_ID') or '').strip()
+AD_CHANNEL_ID = (os.environ.get('AD_CHANNEL_ID') or '').strip()
+LOG_CHANNEL_ID = (os.environ.get('LOG_CHANNEL_ID') or '').strip()
+MOD_LOG_CHANNEL_ID = (os.environ.get('MOD_LOG_CHANNEL_ID') or '').strip()
+
+if not BOT_TOKEN or not OWNER_ID_STR:
+    print("CRITICAL ERROR: BOT_TOKEN and OWNER_ID must be set in .env")
+    sys.exit(1)
+
+VALID_BOT_TOKENS = [t for t in (BOT_TOKEN, MARKET_BOT_TOKEN) if t]
+OWNER_ID = int(OWNER_ID_STR)
+TIMEZONE = pytz.timezone('Asia/Kuala_Lumpur')
+
+DB_PATH = os.path.join(SCRIPT_DIR, 'tickets.db')
+UPLOAD_DIR = os.path.join(SCRIPT_DIR, 'ticket_uploads')
+WEB_DIR = os.path.join(SCRIPT_DIR, 'ticket_web')
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(WEB_DIR, exist_ok=True)
+
+ALLOWED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.mov', '.pdf'}
+IMAGE_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
+VIDEO_EXTENSIONS = {'.mp4', '.mov'}
+MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
+MAX_OPEN_TICKETS_PER_USER = 2
+NOTIFY_COOLDOWN_SECONDS = 15
+AUTO_CLOSE_HOURS = 48
+
+CATEGORIES = [
+    "Report a Post",
+    "Timeout / Ban Appeal",
+    "Subscription Issue",
+    "Bug / Improvement",
+    "Other"
+]
+
+TIER_META = {
+    'b':  {'name': 'Biasa',      'code': 'B'},
+    'b+': {'name': 'Bos',        'code': 'B+'},
+    'a':  {'name': 'Along',      'code': 'A'},
+    's':  {'name': 'Sultan',     'code': 'S'},
+    'c+': {'name': 'Club',       'code': 'C+'},
+    'c':  {'name': 'Cepat Kaya', 'code': 'C'},
+    'p':  {'name': 'Partner',    'code': 'P'}
+}
+
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_BYTES
+
+
+# ==========================================
+# GENERAL HELPERS
+# ==========================================
+
+def format_duration(seconds: Union[int, float]) -> str:
+    seconds = int(seconds)
+    if seconds <= 0:
+        return "0 seconds"
+    if seconds < 60:
+        return f"{seconds} second" + ("s" if seconds != 1 else "")
+    days = seconds // 86400
+    hours = (seconds % 86400) // 3600
+    minutes = (seconds % 3600) // 60
+    secs = seconds % 60
+    parts = []
+    if days > 0:
+        parts.append(f"{days} day" + ("s" if days != 1 else ""))
+    if hours > 0:
+        parts.append(f"{hours} hour" + ("s" if hours != 1 else ""))
+    if minutes > 0 and days == 0:
+        parts.append(f"{minutes} minute" + ("s" if minutes != 1 else ""))
+    if secs > 0 and days == 0 and hours == 0:
+        parts.append(f"{secs} second" + ("s" if secs != 1 else ""))
+    return " ".join(parts)
+
+
+# ==========================================
+# DATABASE SETUP & HELPERS
+# ==========================================
+
+def get_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db():
+    with get_db() as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS staff_profiles (
+                user_id INTEGER PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                is_available INTEGER NOT NULL DEFAULT 1,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                user_name TEXT NOT NULL,
+                username TEXT,
+                category TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                assigned_to INTEGER,
+                assigned_role TEXT,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                closed_at REAL,
+                closed_by INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL,
+                sender_id INTEGER NOT NULL,
+                sender_role TEXT NOT NULL,
+                sender_label TEXT NOT NULL,
+                body TEXT,
+                media_path TEXT,
+                media_type TEXT,
+                media_name TEXT,
+                is_internal INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS notification_log (
+                ticket_id INTEGER NOT NULL,
+                recipient_id INTEGER NOT NULL,
+                last_sent_ts REAL NOT NULL,
+                PRIMARY KEY (ticket_id, recipient_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_directory (
+                user_id INTEGER PRIMARY KEY,
+                user_name TEXT,
+                username TEXT,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS post_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_type TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                user_name TEXT NOT NULL,
+                username TEXT,
+                user_tier TEXT NOT NULL DEFAULT 'b',
+                content_type TEXT NOT NULL,
+                content TEXT,
+                photo_file_id TEXT,
+                is_partner INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                actioned_by INTEGER,
+                actioned_by_name TEXT,
+                action_taken TEXT,
+                actioned_at REAL
+            );
+
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                user_id INTEGER PRIMARY KEY,
+                user_name TEXT,
+                username TEXT,
+                tier TEXT NOT NULL,
+                method TEXT NOT NULL,
+                duration_days INTEGER NOT NULL,
+                started_at REAL NOT NULL,
+                expiry REAL NOT NULL
+            );
+        """)
+        conn.commit()
+
+
+def upsert_user_directory_from_tg(tg_user: Dict[str, Any]):
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO user_directory (user_id, user_name, username, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET user_name = excluded.user_name, username = excluded.username, updated_at = excluded.updated_at",
+                (int(tg_user['id']), tg_user['name'], tg_user.get('username') or '', time.time())
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def get_directory_map(conn: sqlite3.Connection) -> Dict[int, Dict[str, str]]:
+    result: Dict[int, Dict[str, str]] = {}
+    for row in conn.execute("SELECT user_id, user_name, username FROM user_directory").fetchall():
+        result[int(row['user_id'])] = {
+            'user_name': row['user_name'] or '',
+            'username': row['username'] or ''
+        }
+    return result
+
+
+# ==========================================
+# SHARED FILE READERS / WRITERS (SYNCED WITH BOTS)
+# ==========================================
+
+def load_id_file(filename: str) -> Set[int]:
+    ids: Set[int] = set()
+    path = os.path.join(SCRIPT_DIR, filename)
+    try:
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    s = line.strip()
+                    if s.isdigit():
+                        ids.add(int(s))
+    except Exception:
+        pass
+    return ids
+
+
+def save_id_file(filename: str, id_set: Set[int]):
+    path = os.path.join(SCRIPT_DIR, filename)
+    with open(path, 'w', encoding='utf-8') as f:
+        for uid in sorted(id_set):
+            f.write(f"{uid}\n")
+
+
+def get_admins_only() -> Set[int]:
+    return load_id_file('admins.txt') - {OWNER_ID}
+
+
+def get_managers_set() -> Set[int]:
+    admins = load_id_file('admins.txt')
+    admins.add(OWNER_ID)
+    return admins
+
+
+def get_moderators_only() -> Set[int]:
+    return load_id_file('moderators.txt') - get_managers_set()
+
+
+def get_user_role(user_id: int) -> str:
+    if user_id == OWNER_ID:
+        return 'owner'
+    if user_id in get_admins_only():
+        return 'admin'
+    if user_id in get_moderators_only():
+        return 'moderator'
+    return 'user'
+
+
+def is_owner_role(role: str) -> bool:
+    return role == 'owner'
+
+
+def is_admin_or_owner_role(role: str) -> bool:
+    return role in ('owner', 'admin')
+
+
+def is_staff_role(role: str) -> bool:
+    return role in ('owner', 'admin', 'moderator')
+
+
+def load_timeouts() -> Dict[int, Dict[str, Union[float, str]]]:
+    timeouts: Dict[int, Dict[str, Union[float, str]]] = {}
+    path = os.path.join(SCRIPT_DIR, 'timeouts.txt')
+    now = time.time()
+    try:
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    if ',' in line:
+                        parts = line.strip().split(',', 2)
+                        if parts[0].isdigit():
+                            uid = int(parts[0])
+                            expiry = float(parts[1])
+                            reason = parts[2] if len(parts) > 2 else "No reason provided."
+                            if expiry > now:
+                                timeouts[uid] = {'expiry': expiry, 'reason': reason}
+    except Exception:
+        pass
+    return timeouts
+
+
+def save_timeouts(timeouts_dict: Dict[int, Dict[str, Union[float, str]]]):
+    path = os.path.join(SCRIPT_DIR, 'timeouts.txt')
+    now = time.time()
+    with open(path, 'w', encoding='utf-8') as f:
+        for uid, data in timeouts_dict.items():
+            if float(data['expiry']) > now:
+                clean_reason = str(data['reason']).replace('\n', ' ').strip() or "No reason provided."
+                f.write(f"{uid},{data['expiry']},{clean_reason}\n")
+
+
+def load_banned_users() -> Dict[int, str]:
+    banned: Dict[int, str] = {}
+    path = os.path.join(SCRIPT_DIR, 'banned_users.txt')
+    try:
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    raw = line.strip()
+                    if not raw or ',' not in raw:
+                        continue
+                    parts = raw.split(',', 1)
+                    if parts[0].isdigit():
+                        banned[int(parts[0])] = parts[1] if len(parts) > 1 else "No reason provided."
+    except Exception:
+        pass
+    return banned
+
+
+def save_banned_users(banned_dict: Dict[int, str]):
+    path = os.path.join(SCRIPT_DIR, 'banned_users.txt')
+    with open(path, 'w', encoding='utf-8') as f:
+        for uid, reason in banned_dict.items():
+            clean_reason = str(reason).replace('\n', ' ').strip() or "No reason provided."
+            f.write(f"{uid},{clean_reason}\n")
+
+
+def load_banned_words() -> Set[str]:
+    words: Set[str] = set()
+    path = os.path.join(SCRIPT_DIR, 'banned_words.txt')
+    try:
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    w = line.strip().lower()
+                    if w:
+                        words.add(w)
+    except Exception:
+        pass
+    return words
+
+
+def save_banned_words(words_set: Set[str]):
+    path = os.path.join(SCRIPT_DIR, 'banned_words.txt')
+    with open(path, 'w', encoding='utf-8') as f:
+        for w in sorted(words_set):
+            f.write(f"{w}\n")
+
+
+def clear_user_pending_queues(target_uid: int) -> int:
+    cleared = 0
+    for q_file in ('persistent_queue_main.json', 'persistent_queue_market.json'):
+        path = os.path.join(SCRIPT_DIR, q_file)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                pq = json.load(f)
+            if not isinstance(pq, list):
+                continue
+            filtered = [j for j in pq if int(j.get('user_id', 0)) != target_uid]
+            diff = len(pq) - len(filtered)
+            if diff > 0:
+                cleared += diff
+                with open(path, 'w', encoding='utf-8') as f:
+                    json.dump(filtered, f, ensure_ascii=False, indent=4)
+        except Exception:
+            pass
+    return cleared
+
+
+def sync_active_subscriptions_txt(target_uid: int, tier_code: Optional[str] = None, expiry: Optional[float] = None):
+    path = os.path.join(SCRIPT_DIR, 'active_subscriptions.txt')
+    lines: List[str] = []
+    now = time.time()
+    if os.path.exists(path):
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                raw = line.strip()
+                if not raw or ',' not in raw:
+                    continue
+                parts = raw.split(',')
+                if len(parts) >= 3 and parts[0].isdigit():
+                    if int(parts[0]) == target_uid:
+                        continue
+                    try:
+                        if float(parts[2]) > now:
+                            lines.append(f"{parts[0]},{parts[1]},{parts[2]}\n")
+                    except ValueError:
+                        continue
+    if tier_code is not None and expiry is not None:
+        lines.append(f"{target_uid},{tier_code},{expiry}\n")
+    with open(path, 'w', encoding='utf-8') as f:
+        f.writelines(lines)
+
+
+def get_user_restriction_info(user_id: int) -> Dict[str, Any]:
+    banned = load_banned_users()
+    timeouts = load_timeouts()
+    now = time.time()
+
+    is_banned = user_id in banned
+    ban_reason = banned.get(user_id, '') if is_banned else ''
+
+    is_timed_out = False
+    timeout_expiry = None
+    timeout_remaining = ''
+    timeout_reason = ''
+    if user_id in timeouts and float(timeouts[user_id]['expiry']) > now:
+        is_timed_out = True
+        timeout_expiry = float(timeouts[user_id]['expiry'])
+        timeout_remaining = format_duration(timeout_expiry - now)
+        timeout_reason = str(timeouts[user_id]['reason'])
+
+    return {
+        'is_banned': is_banned,
+        'ban_reason': ban_reason,
+        'is_timed_out': is_timed_out,
+        'timeout_expiry': timeout_expiry,
+        'timeout_remaining': timeout_remaining,
+        'timeout_reason': timeout_reason
+    }
+
+
+def get_staff_profile(conn: sqlite3.Connection, user_id: int, role: str) -> Dict[str, Any]:
+    row = conn.execute(
+        "SELECT user_id, display_name, is_available FROM staff_profiles WHERE user_id = ?",
+        (user_id,)
+    ).fetchone()
+    if row:
+        return dict(row)
+
+    if role == 'owner':
+        default_name = "Owner"
+    elif role in ('admin', 'manager'):
+        default_name = f"Admin #{str(user_id)[-4:]}"
+    else:
+        default_name = f"Moderator #{str(user_id)[-4:]}"
+
+    return {
+        'user_id': user_id,
+        'display_name': default_name,
+        'is_available': 1
+    }
+
+
+def pick_moderator_for_ticket(conn: sqlite3.Connection) -> Optional[int]:
+    mods = sorted(get_moderators_only())
+    if not mods:
+        return None
+
+    candidates = []
+    for mod_id in mods:
+        prof = get_staff_profile(conn, mod_id, 'moderator')
+        if int(prof['is_available']) != 1:
+            continue
+        open_count = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status IN ('open', 'assigned')",
+            (mod_id,)
+        ).fetchone()['cnt']
+        last_assigned = conn.execute(
+            "SELECT MAX(created_at) AS last_ts FROM tickets WHERE assigned_to = ?",
+            (mod_id,)
+        ).fetchone()['last_ts'] or 0.0
+        candidates.append((open_count, last_assigned, mod_id))
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    return candidates[0][2]
+
+
+# ==========================================
+# SECURITY: TELEGRAM initData & MEDIA SIGNING
+# ==========================================
+
+def verify_telegram_init_data(init_data: str) -> Optional[Dict[str, Any]]:
+    if not init_data:
+        return None
+    try:
+        parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
+        received_hash = parsed.pop('hash', None)
+        if not received_hash:
+            return None
+
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+        matched = False
+        for token in VALID_BOT_TOKENS:
+            secret_key = hmac.new(b"WebAppData", token.encode('utf-8'), hashlib.sha256).digest()
+            calculated_hash = hmac.new(secret_key, data_check_string.encode('utf-8'), hashlib.sha256).hexdigest()
+            if hmac.compare_digest(calculated_hash, received_hash):
+                matched = True
+                break
+
+        if not matched:
+            return None
+
+        auth_date = int(parsed.get('auth_date', '0'))
+        if time.time() - auth_date > 86400:  # 24-hour session window
+            return None
+
+        user_raw = parsed.get('user')
+        if not user_raw:
+            return None
+        user_obj = json.loads(user_raw)
+        user_id = int(user_obj['id'])
+        first_name = str(user_obj.get('first_name', '')).strip()
+        last_name = str(user_obj.get('last_name', '')).strip()
+        full_name = f"{first_name} {last_name}".strip() or f"User {user_id}"
+
+        return {
+            'id': user_id,
+            'name': full_name,
+            'username': user_obj.get('username') or ''
+        }
+    except Exception:
+        return None
+
+
+def sign_media_filename(filename: str) -> str:
+    return hmac.new(BOT_TOKEN.encode('utf-8'), f"media:{filename}".encode('utf-8'), hashlib.sha256).hexdigest()[:24]
+
+
+def sign_tg_photo(channel_type: str, file_id: str) -> str:
+    return hmac.new(BOT_TOKEN.encode('utf-8'), f"tgphoto:{channel_type}:{file_id}".encode('utf-8'), hashlib.sha256).hexdigest()[:24]
+
+
+def media_url_for(filename: Optional[str]) -> Optional[str]:
+    if not filename:
+        return None
+    sig = sign_media_filename(filename)
+    return f"/media/{filename}?sig={sig}"
+
+
+def tg_photo_url_for(channel_type: str, file_id: Optional[str]) -> Optional[str]:
+    if not file_id:
+        return None
+    sig = sign_tg_photo(channel_type, file_id)
+    return f"/tg_photo/{channel_type}/{urllib.parse.quote(file_id, safe='')}?sig={sig}"
+
+
+def require_telegram_auth(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        init_data = request.headers.get('X-Telegram-Init-Data', '')
+        tg_user = verify_telegram_init_data(init_data)
+        if not tg_user:
+            return jsonify({'error': 'Unauthorized. Please open this app inside Telegram.'}), 401
+        tg_user['role'] = get_user_role(tg_user['id'])
+        return fn(tg_user, *args, **kwargs)
+    return wrapper
+
+
+# ==========================================
+# TELEGRAM BOT API HELPERS (NOTIFICATIONS, AUDIT, DELETE)
+# ==========================================
+
+def _send_telegram_bg(chat_id: int, text: str, ticket_id: Optional[int] = None, include_ticket_btn: bool = False):
+    payload: Dict[str, Any] = {
+        'chat_id': chat_id,
+        'text': text,
+        'parse_mode': 'HTML'
+    }
+    if ticket_id is not None and TICKET_APP_URL.startswith('https://'):
+        payload['reply_markup'] = {
+            'inline_keyboard': [[
+                {
+                    'text': f"🎫 Open Ticket #{ticket_id}",
+                    'web_app': {'url': f"{TICKET_APP_URL}?ticket={ticket_id}"}
+                }
+            ]]
+        }
+    elif include_ticket_btn and TICKET_APP_URL.startswith('https://'):
+        payload['reply_markup'] = {
+            'inline_keyboard': [[
+                {
+                    'text': "🎫 Open Support / Appeal Ticket",
+                    'web_app': {'url': TICKET_APP_URL}
+                }
+            ]]
+        }
+
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload)
+            if resp.status_code != 200 and MARKET_BOT_TOKEN:
+                client.post(f"https://api.telegram.org/bot{MARKET_BOT_TOKEN}/sendMessage", json=payload)
+    except Exception as e:
+        print(f"Notification error to {chat_id}: {e}")
+
+
+def notify_user(recipient_id: int, text: str, ticket_id: Optional[int] = None, bypass_cooldown: bool = False, include_ticket_btn: bool = False):
+    now = time.time()
+    if ticket_id is not None and not bypass_cooldown:
+        try:
+            with get_db() as conn:
+                row = conn.execute(
+                    "SELECT last_sent_ts FROM notification_log WHERE ticket_id = ? AND recipient_id = ?",
+                    (ticket_id, recipient_id)
+                ).fetchone()
+                if row and (now - float(row['last_sent_ts'])) < NOTIFY_COOLDOWN_SECONDS:
+                    return
+                conn.execute(
+                    "INSERT INTO notification_log (ticket_id, recipient_id, last_sent_ts) VALUES (?, ?, ?) "
+                    "ON CONFLICT(ticket_id, recipient_id) DO UPDATE SET last_sent_ts = excluded.last_sent_ts",
+                    (ticket_id, recipient_id, now)
+                )
+                conn.commit()
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_send_telegram_bg,
+        args=(recipient_id, text, ticket_id, include_ticket_btn),
+        daemon=True
+    ).start()
+
+
+def notify_managers(text: str, ticket_id: Optional[int] = None, exclude_id: Optional[int] = None, bypass_cooldown: bool = False):
+    for mgr_id in get_managers_set():
+        if exclude_id and mgr_id == exclude_id:
+            continue
+        notify_user(mgr_id, text, ticket_id=ticket_id, bypass_cooldown=bypass_cooldown)
+
+
+def _send_audit_bg(owner_log: str, mod_log: Optional[str] = None):
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            if LOG_CHANNEL_ID:
+                client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                    json={'chat_id': LOG_CHANNEL_ID, 'text': owner_log, 'parse_mode': 'HTML'}
+                )
+            if mod_log and MOD_LOG_CHANNEL_ID:
+                client.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                    json={'chat_id': MOD_LOG_CHANNEL_ID, 'text': mod_log, 'parse_mode': 'HTML'}
+                )
+    except Exception as e:
+        print(f"Audit log send error: {e}")
+
+
+def log_dashboard_action(action_type: str, executor: Dict[str, Any], target_id: int, reason: str, duration: Optional[str] = None):
+    exec_name = html.escape(str(executor.get('name', 'Staff')))
+    exec_uid = executor.get('id', 'System')
+
+    owner_log = (
+        f"🛡️ <b>DASHBOARD ACTION: {html.escape(action_type.upper())}</b>\n\n"
+        f"👤 <b>Target ID:</b> <code>{target_id}</code>\n"
+        f"👮 <b>By:</b> {exec_name} (<code>{exec_uid}</code>)\n"
+    )
+    if duration:
+        owner_log += f"⏳ <b>Duration:</b> {html.escape(duration)}\n"
+    owner_log += f"📝 <b>Reason:</b> {html.escape(reason)}"
+
+    mod_log = (
+        f"🛡️ <b>MODERATION ACTION: {html.escape(action_type.upper())}</b>\n\n"
+        f"👤 <b>Target ID:</b> <code>{target_id}</code>\n"
+        f"👮 <b>By:</b> <code>{exec_uid}</code>\n"
+    )
+    if duration:
+        mod_log += f"⏳ <b>Duration:</b> {html.escape(duration)}\n"
+    mod_log += f"📝 <b>Reason:</b> {html.escape(reason)}"
+
+    threading.Thread(target=_send_audit_bg, args=(owner_log, mod_log), daemon=True).start()
+
+
+def delete_telegram_channel_message(channel_type: str, channel_id: str, message_id: int) -> bool:
+    token = MARKET_BOT_TOKEN if (channel_type == 'market' and MARKET_BOT_TOKEN) else BOT_TOKEN
+    target_chat = channel_id or (AD_CHANNEL_ID if channel_type == 'market' else CHANNEL_ID)
+    if not token or not target_chat or not message_id:
+        return False
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            resp = client.post(
+                f"https://api.telegram.org/bot{token}/deleteMessage",
+                json={'chat_id': target_chat, 'message_id': int(message_id)}
+            )
+            data = resp.json()
+            return bool(data.get('ok'))
+    except Exception as e:
+        print(f"Delete channel message error: {e}")
+        return False
+
+
+# ==========================================
+# BACKGROUND WORKER: AUTO-CLOSE INACTIVE TICKETS
+# ==========================================
+
+def auto_close_worker():
+    while True:
+        time.sleep(1800)  # Check every 30 minutes
+        try:
+            cutoff = time.time() - (AUTO_CLOSE_HOURS * 3600)
+            with get_db() as conn:
+                rows = conn.execute(
+                    "SELECT id, user_id, subject FROM tickets WHERE status IN ('assigned', 'escalated') AND updated_at < ?",
+                    (cutoff,)
+                ).fetchall()
+                for t in rows:
+                    last_pub = conn.execute(
+                        "SELECT sender_role FROM messages WHERE ticket_id = ? AND is_internal = 0 ORDER BY id DESC LIMIT 1",
+                        (t['id'],)
+                    ).fetchone()
+                    if last_pub and last_pub['sender_role'] in ('moderator', 'manager', 'admin', 'owner'):
+                        now = time.time()
+                        conn.execute(
+                            "UPDATE tickets SET status = 'closed', closed_at = ?, updated_at = ? WHERE id = ?",
+                            (now, now, t['id'])
+                        )
+                        conn.execute(
+                            "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, is_internal, created_at) "
+                            "VALUES (?, 0, 'system', 'System', ?, 0, ?)",
+                            (t['id'], f"Ticket automatically closed after {AUTO_CLOSE_HOURS} hours of inactivity.", now)
+                        )
+                        conn.commit()
+                        notify_user(
+                            t['user_id'],
+                            f"🔒 <b>Ticket #{t['id']} Auto-Closed</b>\n\n"
+                            f"<b>Subject:</b> {html.escape(t['subject'])}\n"
+                            f"This ticket was closed automatically after {AUTO_CLOSE_HOURS} hours without a reply. "
+                            f"If you still need help, feel free to open a new ticket.",
+                            ticket_id=t['id'],
+                            bypass_cooldown=True
+                        )
+        except Exception as e:
+            print(f"Auto-close worker error: {e}")
+
+
+# ==========================================
+# FILE UPLOAD & SERIALIZERS
+# ==========================================
+
+def save_uploaded_media(file_storage) -> Dict[str, Optional[str]]:
+    if not file_storage or not file_storage.filename:
+        return {'media_path': None, 'media_type': None, 'media_name': None}
+
+    orig_name = os.path.basename(file_storage.filename)
+    ext = os.path.splitext(orig_name)[1].lower()
+    if ext not in ALLOWED_EXTENSIONS:
+        raise ValueError("Unsupported file type. Allowed: JPG, PNG, WebP, GIF, MP4, MOV, PDF.")
+
+    unique_name = f"{uuid.uuid4().hex}{ext}"
+    save_path = os.path.join(UPLOAD_DIR, unique_name)
+    file_storage.save(save_path)
+
+    if ext in IMAGE_EXTENSIONS:
+        m_type = 'image'
+    elif ext in VIDEO_EXTENSIONS:
+        m_type = 'video'
+    else:
+        m_type = 'file'
+
+    return {
+        'media_path': unique_name,
+        'media_type': m_type,
+        'media_name': orig_name[:120]
+    }
+
+
+def serialize_ticket(conn: sqlite3.Connection, row: sqlite3.Row, viewer_role: str) -> Dict[str, Any]:
+    assigned_name = None
+    if row['assigned_to']:
+        a_role = row['assigned_role'] or get_user_role(row['assigned_to'])
+        prof = get_staff_profile(conn, row['assigned_to'], a_role)
+        assigned_name = prof['display_name']
+
+    last_msg_sql = (
+        "SELECT body, media_type, created_at FROM messages WHERE ticket_id = ? "
+        + ("" if is_staff_role(viewer_role) else "AND is_internal = 0 ")
+        + "ORDER BY id DESC LIMIT 1"
+    )
+    last_msg = conn.execute(last_msg_sql, (row['id'],)).fetchone()
+    preview = ""
+    if last_msg:
+        if last_msg['body']:
+            preview = last_msg['body'][:80]
+        elif last_msg['media_type']:
+            preview = f"[Attached {last_msg['media_type']}]"
+
+    item = {
+        'id': row['id'],
+        'user_id': row['user_id'],
+        'user_name': row['user_name'],
+        'username': row['username'] or '',
+        'category': row['category'],
+        'subject': row['subject'],
+        'status': row['status'],
+        'assigned_to': row['assigned_to'],
+        'assigned_role': row['assigned_role'],
+        'assigned_name': assigned_name or 'Unassigned',
+        'created_at': row['created_at'],
+        'updated_at': row['updated_at'],
+        'closed_at': row['closed_at'],
+        'preview': preview
+    }
+
+    if is_staff_role(viewer_role):
+        item['user_restriction'] = get_user_restriction_info(int(row['user_id']))
+
+    return item
+
+
+def serialize_message(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        'id': row['id'],
+        'ticket_id': row['ticket_id'],
+        'sender_id': row['sender_id'],
+        'sender_role': row['sender_role'],
+        'sender_label': row['sender_label'],
+        'body': row['body'] or '',
+        'media_url': media_url_for(row['media_path']),
+        'media_type': row['media_type'],
+        'media_name': row['media_name'],
+        'is_internal': bool(row['is_internal']),
+        'created_at': row['created_at']
+    }
+
+
+def can_view_ticket(ticket: sqlite3.Row, tg_user: Dict[str, Any]) -> bool:
+    role = tg_user['role']
+    uid = tg_user['id']
+    if is_admin_or_owner_role(role):
+        return True
+    if role == 'moderator':
+        return ticket['assigned_to'] == uid or ticket['user_id'] == uid or ticket['assigned_to'] is None
+    return ticket['user_id'] == uid
+
+
+def can_reply_ticket(ticket: sqlite3.Row, tg_user: Dict[str, Any]) -> bool:
+    if ticket['status'] == 'closed':
+        return False
+    role = tg_user['role']
+    uid = tg_user['id']
+    if is_admin_or_owner_role(role):
+        return True
+    if role == 'moderator':
+        if ticket['user_id'] == uid:
+            return True
+        if ticket['assigned_role'] in ('owner', 'admin', 'manager'):
+            return False  # Locked once an Admin or Owner takes over
+        return ticket['assigned_to'] == uid or ticket['assigned_to'] is None
+    return ticket['user_id'] == uid
+
+
+# ==========================================
+# STATIC, UPLOADED MEDIA & TELEGRAM PHOTO PROXY
+# ==========================================
+
+@app.errorhandler(413)
+def file_too_large(_e):
+    return jsonify({'error': 'File is too large. Maximum allowed size is 5 MB.'}), 413
+
+
+@app.route('/')
+def index():
+    return send_from_directory(WEB_DIR, 'index.html')
+
+
+@app.route('/media/<path:filename>')
+def serve_media(filename: str):
+    sig = request.args.get('sig', '')
+    safe_name = os.path.basename(filename)
+    if not sig or not hmac.compare_digest(sig, sign_media_filename(safe_name)):
+        abort(403)
+    return send_from_directory(UPLOAD_DIR, safe_name)
+
+
+@app.route('/tg_photo/<channel_type>/<path:file_id>')
+def proxy_tg_photo(channel_type: str, file_id: str):
+    sig = request.args.get('sig', '')
+    if channel_type not in ('main', 'market'):
+        abort(400)
+    if not sig or not hmac.compare_digest(sig, sign_tg_photo(channel_type, file_id)):
+        abort(403)
+
+    token = MARKET_BOT_TOKEN if (channel_type == 'market' and MARKET_BOT_TOKEN) else BOT_TOKEN
+    if not token:
+        abort(404)
+
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            meta_resp = client.get(f"https://api.telegram.org/bot{token}/getFile", params={'file_id': file_id})
+            meta = meta_resp.json()
+            if not meta.get('ok'):
+                abort(404)
+            file_path = meta['result']['file_path']
+            img_resp = client.get(f"https://api.telegram.org/file/bot{token}/{file_path}")
+            if img_resp.status_code != 200:
+                abort(404)
+            ctype = img_resp.headers.get('content-type', 'image/jpeg')
+            resp = Response(img_resp.content, mimetype=ctype)
+            resp.headers['Cache-Control'] = 'private, max-age=3600'
+            return resp
+    except Exception:
+        abort(404)
+
+
+# ==========================================
+# PROFILE & STAFF AVAILABILITY
+# ==========================================
+
+@app.route('/api/me', methods=['GET'])
+@require_telegram_auth
+def api_me(tg_user):
+    upsert_user_directory_from_tg(tg_user)
+    role = tg_user['role']
+    with get_db() as conn:
+        profile = None
+        if is_staff_role(role):
+            profile = get_staff_profile(conn, tg_user['id'], role)
+        open_count = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM tickets WHERE user_id = ? AND status != 'closed'",
+            (tg_user['id'],)
+        ).fetchone()['cnt']
+
+    permissions = {
+        'view_logs': is_staff_role(role),
+        'view_log_identities': is_owner_role(role),
+        'combo_punish': is_staff_role(role),
+        'manage_timeouts': is_staff_role(role),
+        'manage_bans': is_admin_or_owner_role(role),
+        'manage_banned_words': is_admin_or_owner_role(role),
+        'takeover_tickets': is_admin_or_owner_role(role),
+        'manage_team': is_owner_role(role),
+        'manage_subscribers': is_owner_role(role),
+        'manage_watchlist': is_owner_role(role)
+    }
+
+    return jsonify({
+        'user': tg_user,
+        'staff_profile': profile,
+        'permissions': permissions,
+        'categories': CATEGORIES,
+        'tiers': TIER_META,
+        'open_ticket_count': open_count,
+        'max_open_tickets': MAX_OPEN_TICKETS_PER_USER
+    })
+
+
+@app.route('/api/staff/availability', methods=['POST'])
+@require_telegram_auth
+def api_toggle_availability(tg_user):
+    if not is_staff_role(tg_user['role']):
+        return jsonify({'error': 'Forbidden'}), 403
+    data = request.get_json(silent=True) or {}
+    is_avail = 1 if data.get('is_available') else 0
+
+    with get_db() as conn:
+        prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
+        conn.execute(
+            "INSERT INTO staff_profiles (user_id, display_name, is_available, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET is_available = excluded.is_available, updated_at = excluded.updated_at",
+            (tg_user['id'], prof['display_name'], is_avail, time.time())
+        )
+        conn.commit()
+    return jsonify({'ok': True, 'is_available': bool(is_avail)})
+
+
+# ==========================================
+# TICKETS API
+# ==========================================
+
+@app.route('/api/tickets', methods=['GET'])
+@require_telegram_auth
+def api_list_tickets(tg_user):
+    role = tg_user['role']
+    uid = tg_user['id']
+    status_filter = (request.args.get('status') or 'all').strip().lower()
+    search = (request.args.get('q') or '').strip().lower()
+
+    with get_db() as conn:
+        if is_admin_or_owner_role(role):
+            rows = conn.execute("SELECT * FROM tickets ORDER BY updated_at DESC").fetchall()
+        elif role == 'moderator':
+            rows = conn.execute(
+                "SELECT * FROM tickets WHERE assigned_to = ? OR assigned_to IS NULL OR user_id = ? ORDER BY updated_at DESC",
+                (uid, uid)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM tickets WHERE user_id = ? ORDER BY updated_at DESC",
+                (uid,)
+            ).fetchall()
+
+        results = []
+        for r in rows:
+            if status_filter == 'active' and r['status'] == 'closed':
+                continue
+            elif status_filter == 'escalated' and r['status'] != 'escalated':
+                continue
+            elif status_filter == 'closed' and r['status'] != 'closed':
+                continue
+
+            item = serialize_ticket(conn, r, role)
+            if search:
+                haystack = f"#{item['id']} {item['subject']} {item['category']} {item['user_name']} {item['username']} {item['user_id']} {item['assigned_name']}".lower()
+                if search not in haystack:
+                    continue
+            results.append(item)
+
+    return jsonify({'tickets': results})
+
+
+@app.route('/api/tickets', methods=['POST'])
+@require_telegram_auth
+def api_create_ticket(tg_user):
+    upsert_user_directory_from_tg(tg_user)
+    category = (request.form.get('category') or 'Other').strip()
+    if category not in CATEGORIES:
+        category = 'Other'
+    subject = (request.form.get('subject') or '').strip()[:120]
+    body = (request.form.get('body') or '').strip()[:3000]
+    media_file = request.files.get('media')
+
+    if not subject:
+        return jsonify({'error': 'Please enter a short subject.'}), 400
+    if not body and not (media_file and media_file.filename):
+        return jsonify({'error': 'Please describe your issue or attach media.'}), 400
+
+    try:
+        media_info = save_uploaded_media(media_file)
+    except ValueError as ve:
+        return jsonify({'error': str(ve)}), 400
+
+    now = time.time()
+    with get_db() as conn:
+        if tg_user['role'] == 'user':
+            open_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tickets WHERE user_id = ? AND status != 'closed'",
+                (tg_user['id'],)
+            ).fetchone()['cnt']
+            if open_cnt >= MAX_OPEN_TICKETS_PER_USER:
+                return jsonify({'error': f'You already have {open_cnt} open tickets. Please wait for one to close first.'}), 400
+
+        assigned_mod = pick_moderator_for_ticket(conn)
+        status = 'assigned' if assigned_mod else 'open'
+        assigned_role = 'moderator' if assigned_mod else None
+
+        cur = conn.execute(
+            "INSERT INTO tickets (user_id, user_name, username, category, subject, status, assigned_to, assigned_role, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (tg_user['id'], tg_user['name'], tg_user['username'], category, subject, status, assigned_mod, assigned_role, now, now)
+        )
+        ticket_id = cur.lastrowid
+
+        conn.execute(
+            "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, media_path, media_type, media_name, is_internal, created_at) "
+            "VALUES (?, ?, 'user', ?, ?, ?, ?, ?, 0, ?)",
+            (
+                ticket_id, tg_user['id'], tg_user['name'], body,
+                media_info['media_path'], media_info['media_type'], media_info['media_name'], now
+            )
+        )
+
+        if assigned_mod:
+            mod_prof = get_staff_profile(conn, assigned_mod, 'moderator')
+            conn.execute(
+                "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, is_internal, created_at) "
+                "VALUES (?, 0, 'system', 'System', ?, 0, ?)",
+                (ticket_id, f"Ticket automatically assigned to {mod_prof['display_name']}.", now + 0.01)
+            )
+        else:
+            conn.execute(
+                "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, is_internal, created_at) "
+                "VALUES (?, 0, 'system', 'System', ?, 0, ?)",
+                (ticket_id, "Ticket created. Waiting for an available moderator or admin.", now + 0.01)
+            )
+
+        conn.commit()
+        ticket_row = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        serialized = serialize_ticket(conn, ticket_row, tg_user['role'])
+
+    safe_subj = html.escape(subject)
+    safe_cat = html.escape(category)
+    safe_user = html.escape(tg_user['name'])
+
+    if assigned_mod:
+        notify_user(
+            assigned_mod,
+            f"🆕 <b>New Ticket Assigned (#{ticket_id})</b>\n\n"
+            f"<b>Category:</b> {safe_cat}\n"
+            f"<b>Subject:</b> {safe_subj}\n"
+            f"<b>From:</b> {safe_user} (<code>{tg_user['id']}</code>)",
+            ticket_id=ticket_id,
+            bypass_cooldown=True
+        )
+    else:
+        notify_managers(
+            f"🆕 <b>New Unassigned Ticket (#{ticket_id})</b>\n"
+            f"<i>No moderators are currently marked available.</i>\n\n"
+            f"<b>Category:</b> {safe_cat}\n"
+            f"<b>Subject:</b> {safe_subj}\n"
+            f"<b>From:</b> {safe_user} (<code>{tg_user['id']}</code>)",
+            ticket_id=ticket_id,
+            bypass_cooldown=True
+        )
+
+    return jsonify({'ticket': serialized}), 201
+
+
+@app.route('/api/tickets/<int:ticket_id>', methods=['GET'])
+@require_telegram_auth
+def api_get_ticket(tg_user, ticket_id: int):
+    after_id = int(request.args.get('after', '0'))
+    with get_db() as conn:
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not ticket:
+            return jsonify({'error': 'Ticket not found.'}), 404
+        if not can_view_ticket(ticket, tg_user):
+            return jsonify({'error': 'Access denied.'}), 403
+
+        if is_staff_role(tg_user['role']):
+            msg_rows = conn.execute(
+                "SELECT * FROM messages WHERE ticket_id = ? AND id > ? ORDER BY id ASC",
+                (ticket_id, after_id)
+            ).fetchall()
+        else:
+            msg_rows = conn.execute(
+                "SELECT * FROM messages WHERE ticket_id = ? AND is_internal = 0 AND id > ? ORDER BY id ASC",
+                (ticket_id, after_id)
+            ).fetchall()
+
+        return jsonify({
+            'ticket': serialize_ticket(conn, ticket, tg_user['role']),
+            'messages': [serialize_message(m) for m in msg_rows],
+            'can_reply': can_reply_ticket(ticket, tg_user)
+        })
+
+
+@app.route('/api/tickets/<int:ticket_id>/messages', methods=['POST'])
+@require_telegram_auth
+def api_post_message(tg_user, ticket_id: int):
+    body = (request.form.get('body') or '').strip()[:3000]
+    is_internal = (request.form.get('is_internal') == '1') and is_staff_role(tg_user['role'])
+    media_file = request.files.get('media')
+
+    if not body and not (media_file and media_file.filename):
+        return jsonify({'error': 'Message cannot be empty.'}), 400
+
+    try:
+        media_info = save_uploaded_media(media_file)
+    except ValueError as ve:
+        return jsonify({'error': str(ve)}), 400
+
+    now = time.time()
+    with get_db() as conn:
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not ticket:
+            return jsonify({'error': 'Ticket not found.'}), 404
+        if not can_reply_ticket(ticket, tg_user):
+            return jsonify({'error': 'You cannot reply to this ticket right now.'}), 403
+
+        if ticket['user_id'] == tg_user['id'] and not is_internal:
+            sender_role = 'user'
+            sender_label = tg_user['name']
+        else:
+            sender_role = tg_user['role']
+            prof = get_staff_profile(conn, tg_user['id'], sender_role)
+            sender_label = prof['display_name']
+            if ticket['assigned_to'] is None and sender_role == 'moderator':
+                conn.execute(
+                    "UPDATE tickets SET assigned_to = ?, assigned_role = 'moderator', status = 'assigned' WHERE id = ?",
+                    (tg_user['id'], ticket_id)
+                )
+
+        cur = conn.execute(
+            "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, media_path, media_type, media_name, is_internal, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                ticket_id, tg_user['id'], sender_role, sender_label, body,
+                media_info['media_path'], media_info['media_type'], media_info['media_name'],
+                1 if is_internal else 0, now
+            )
+        )
+        msg_id = cur.lastrowid
+        conn.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (now, ticket_id))
+        conn.commit()
+
+        new_msg = conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        serialized_msg = serialize_message(new_msg)
+
+    snippet = html.escape(body[:180]) if body else f"[Attached {media_info['media_type']}]"
+    safe_subj = html.escape(ticket['subject'])
+
+    if is_internal:
+        note_text = (
+            f"🔒 <b>Internal Note on Ticket #{ticket_id}</b>\n"
+            f"<b>By:</b> {html.escape(sender_label)}\n\n"
+            f"{snippet}"
+        )
+        notify_managers(note_text, ticket_id=ticket_id, exclude_id=tg_user['id'])
+        if ticket['assigned_to'] and ticket['assigned_to'] != tg_user['id'] and ticket['assigned_to'] not in get_managers_set():
+            notify_user(ticket['assigned_to'], note_text, ticket_id=ticket_id)
+    elif sender_role == 'user':
+        user_reply_text = (
+            f"💬 <b>New Reply on Ticket #{ticket_id}</b>\n"
+            f"<b>Subject:</b> {safe_subj}\n"
+            f"<b>From:</b> {html.escape(tg_user['name'])}\n\n"
+            f"{snippet}"
+        )
+        if ticket['status'] == 'escalated' or ticket['assigned_role'] in ('owner', 'admin', 'manager') or not ticket['assigned_to']:
+            notify_managers(user_reply_text, ticket_id=ticket_id)
+        else:
+            notify_user(ticket['assigned_to'], user_reply_text, ticket_id=ticket_id)
+    else:
+        staff_reply_text = (
+            f"💬 <b>New Reply on Ticket #{ticket_id}</b>\n"
+            f"<b>Subject:</b> {safe_subj}\n"
+            f"<b>From:</b> {html.escape(sender_label)}\n\n"
+            f"{snippet}"
+        )
+        notify_user(ticket['user_id'], staff_reply_text, ticket_id=ticket_id)
+
+    return jsonify({'message': serialized_msg}), 201
+
+
+@app.route('/api/tickets/<int:ticket_id>/escalate', methods=['POST'])
+@require_telegram_auth
+def api_escalate_ticket(tg_user, ticket_id: int):
+    if not is_staff_role(tg_user['role']):
+        return jsonify({'error': 'Forbidden'}), 403
+    data = request.get_json(silent=True) or {}
+    reason = (data.get('reason') or '').strip()[:400]
+
+    now = time.time()
+    with get_db() as conn:
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not ticket:
+            return jsonify({'error': 'Ticket not found.'}), 404
+        if ticket['status'] == 'closed':
+            return jsonify({'error': 'Cannot escalate a closed ticket.'}), 400
+        if tg_user['role'] == 'moderator' and ticket['assigned_to'] != tg_user['id']:
+            return jsonify({'error': 'You can only escalate tickets assigned to you.'}), 403
+
+        prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
+        conn.execute(
+            "UPDATE tickets SET status = 'escalated', updated_at = ? WHERE id = ?",
+            (now, ticket_id)
+        )
+        conn.execute(
+            "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, is_internal, created_at) "
+            "VALUES (?, 0, 'system', 'System', ?, 0, ?)",
+            (ticket_id, f"{prof['display_name']} escalated this ticket to a Manager.", now)
+        )
+        if reason:
+            conn.execute(
+                "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, is_internal, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 1, ?)",
+                (ticket_id, tg_user['id'], tg_user['role'], prof['display_name'], f"Escalation note: {reason}", now + 0.01)
+            )
+        conn.commit()
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        serialized = serialize_ticket(conn, ticket, tg_user['role'])
+
+    notify_managers(
+        f"🚨 <b>Ticket #{ticket_id} Escalated</b>\n\n"
+        f"<b>Subject:</b> {html.escape(ticket['subject'])}\n"
+        f"<b>Escalated By:</b> {html.escape(prof['display_name'])}\n"
+        + (f"<b>Note:</b> {html.escape(reason)}" if reason else ""),
+        ticket_id=ticket_id,
+        bypass_cooldown=True
+    )
+    notify_user(
+        ticket['user_id'],
+        f"⬆️ <b>Ticket #{ticket_id} Update</b>\nYour ticket has been escalated to a Manager for further review.",
+        ticket_id=ticket_id,
+        bypass_cooldown=True
+    )
+    return jsonify({'ticket': serialized})
+
+
+@app.route('/api/tickets/<int:ticket_id>/takeover', methods=['POST'])
+@require_telegram_auth
+def api_takeover_ticket(tg_user, ticket_id: int):
+    if not is_admin_or_owner_role(tg_user['role']):
+        return jsonify({'error': 'Only Admins or Owner can take over tickets.'}), 403
+
+    now = time.time()
+    with get_db() as conn:
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not ticket:
+            return jsonify({'error': 'Ticket not found.'}), 404
+        if ticket['status'] == 'closed':
+            return jsonify({'error': 'Reopen the ticket before taking over.'}), 400
+
+        prev_mod = ticket['assigned_to']
+        mgr_prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
+
+        conn.execute(
+            "UPDATE tickets SET assigned_to = ?, assigned_role = ?, status = 'assigned', updated_at = ? WHERE id = ?",
+            (tg_user['id'], tg_user['role'], now, ticket_id)
+        )
+        conn.execute(
+            "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, is_internal, created_at) "
+            "VALUES (?, 0, 'system', 'System', ?, 0, ?)",
+            (ticket_id, f"{mgr_prof['display_name']} has taken over this ticket.", now)
+        )
+        conn.commit()
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        serialized = serialize_ticket(conn, ticket, tg_user['role'])
+
+    notify_user(
+        ticket['user_id'],
+        f"⚡ <b>Ticket #{ticket_id} Update</b>\nA Manager ({html.escape(mgr_prof['display_name'])}) has taken over your ticket.",
+        ticket_id=ticket_id,
+        bypass_cooldown=True
+    )
+    if prev_mod and prev_mod != tg_user['id'] and prev_mod not in get_managers_set():
+        notify_user(
+            prev_mod,
+            f"ℹ️ <b>Ticket #{ticket_id} Taken Over</b>\nA Manager has taken over Ticket #{ticket_id}. It is now read-only for moderators.",
+            ticket_id=ticket_id,
+            bypass_cooldown=True
+        )
+    return jsonify({'ticket': serialized})
+
+
+@app.route('/api/tickets/<int:ticket_id>/close', methods=['POST'])
+@require_telegram_auth
+def api_close_ticket(tg_user, ticket_id: int):
+    if not is_staff_role(tg_user['role']):
+        return jsonify({'error': 'Only staff can close tickets.'}), 403
+
+    now = time.time()
+    with get_db() as conn:
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not ticket:
+            return jsonify({'error': 'Ticket not found.'}), 404
+        if ticket['status'] == 'closed':
+            return jsonify({'error': 'Ticket is already closed.'}), 400
+        if tg_user['role'] == 'moderator' and (ticket['assigned_role'] in ('owner', 'admin', 'manager') or ticket['assigned_to'] != tg_user['id']):
+            return jsonify({'error': 'You cannot close this ticket.'}), 403
+
+        prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
+        conn.execute(
+            "UPDATE tickets SET status = 'closed', closed_at = ?, closed_by = ?, updated_at = ? WHERE id = ?",
+            (now, tg_user['id'], now, ticket_id)
+        )
+        conn.execute(
+            "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, is_internal, created_at) "
+            "VALUES (?, 0, 'system', 'System', ?, 0, ?)",
+            (ticket_id, f"Ticket marked as closed by {prof['display_name']}.", now)
+        )
+        conn.commit()
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        serialized = serialize_ticket(conn, ticket, tg_user['role'])
+
+    notify_user(
+        ticket['user_id'],
+        f"✅ <b>Ticket #{ticket_id} Closed</b>\n\n"
+        f"<b>Subject:</b> {html.escape(ticket['subject'])}\n"
+        f"Closed by {html.escape(prof['display_name'])}. You can still view the chat history inside the Mini App.",
+        ticket_id=ticket_id,
+        bypass_cooldown=True
+    )
+    return jsonify({'ticket': serialized})
+
+
+@app.route('/api/tickets/<int:ticket_id>/reopen', methods=['POST'])
+@require_telegram_auth
+def api_reopen_ticket(tg_user, ticket_id: int):
+    if not is_admin_or_owner_role(tg_user['role']):
+        return jsonify({'error': 'Only Admins or Owner can reopen tickets.'}), 403
+
+    now = time.time()
+    with get_db() as conn:
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not ticket:
+            return jsonify({'error': 'Ticket not found.'}), 404
+
+        prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
+        new_status = 'assigned' if ticket['assigned_to'] else 'open'
+        conn.execute(
+            "UPDATE tickets SET status = ?, closed_at = NULL, closed_by = NULL, updated_at = ? WHERE id = ?",
+            (new_status, now, ticket_id)
+        )
+        conn.execute(
+            "INSERT INTO messages (ticket_id, sender_id, sender_role, sender_label, body, is_internal, created_at) "
+            "VALUES (?, 0, 'system', 'System', ?, 0, ?)",
+            (ticket_id, f"Ticket reopened by {prof['display_name']}.", now)
+        )
+        conn.commit()
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        serialized = serialize_ticket(conn, ticket, tg_user['role'])
+
+    notify_user(
+        ticket['user_id'],
+        f"🔄 <b>Ticket #{ticket_id} Reopened</b>\nA Manager has reopened your ticket so you can continue the conversation.",
+        ticket_id=ticket_id,
+        bypass_cooldown=True
+    )
+    return jsonify({'ticket': serialized})
+
+
+# ==========================================
+# SEPARATE POST LOGS & COMBO PUNISH API
+# ==========================================
+
+@app.route('/api/logs', methods=['GET'])
+@require_telegram_auth
+def api_list_post_logs(tg_user):
+    role = tg_user['role']
+    if not is_staff_role(role):
+        return jsonify({'error': 'Staff only.'}), 403
+
+    channel = (request.args.get('channel') or 'main').strip().lower()
+    if channel not in ('main', 'market'):
+        channel = 'main'
+    search = (request.args.get('q') or '').strip().lower()
+    limit = min(max(int(request.args.get('limit', '60')), 1), 200)
+
+    watched_ids = load_id_file('watched_users.txt') if is_owner_role(role) else set()
+    owner_view = is_owner_role(role)
+
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM post_logs WHERE channel_type = ? ORDER BY id DESC LIMIT ?",
+            (channel, limit * 2 if search else limit)
+        ).fetchall()
+
+    logs = []
+    for r in rows:
+        uid = int(r['user_id'])
+        content = r['content'] or ''
+        tier_code = (r['user_tier'] or 'b').lower()
+        tier_info = TIER_META.get(tier_code, TIER_META['b'])
+
+        if search:
+            if owner_view:
+                haystack = f"{uid} {r['user_name']} {r['username'] or ''} {content} {r['message_id']}".lower()
+            else:
+                # Non-owners cannot search by hidden name/username
+                haystack = f"{uid} {content} {r['message_id']}".lower()
+            if search not in haystack:
+                continue
+
+        entry: Dict[str, Any] = {
+            'id': r['id'],
+            'channel_type': r['channel_type'],
+            'message_id': r['message_id'],
+            'user_id': uid,
+            'user_tier': tier_code,
+            'tier_name': tier_info['name'],
+            'tier_code': tier_info['code'],
+            'is_partner': bool(r['is_partner']) or (tier_code == 'p'),
+            'content_type': r['content_type'],
+            'content': content,
+            'photo_url': tg_photo_url_for(r['channel_type'], r['photo_file_id']) if r['photo_file_id'] else None,
+            'created_at': r['created_at'],
+            'actioned_by': r['actioned_by'],
+            'actioned_by_name': r['actioned_by_name'],
+            'action_taken': r['action_taken'],
+            'actioned_at': r['actioned_at'],
+            'user_name': r['user_name'] if owner_view else None,
+            'username': (r['username'] or '') if owner_view else None,
+            'is_watched': (uid in watched_ids) if owner_view else False
+        }
+        logs.append(entry)
+        if len(logs) >= limit:
+            break
+
+    return jsonify({'logs': logs, 'channel': channel})
+
+
+@app.route('/api/logs/<int:log_id>/combo_punish', methods=['POST'])
+@require_telegram_auth
+def api_combo_punish(tg_user, log_id: int):
+    if not is_staff_role(tg_user['role']):
+        return jsonify({'error': 'Staff only.'}), 403
+
+    with get_db() as conn:
+        log_row = conn.execute("SELECT * FROM post_logs WHERE id = ?", (log_id,)).fetchone()
+        if not log_row:
+            return jsonify({'error': 'Log entry not found.'}), 404
+
+        if log_row['action_taken']:
+            return jsonify({'error': f"Already handled by {log_row['actioned_by_name'] or 'staff'}."}), 400
+
+        channel_type = log_row['channel_type']
+        is_partner_post = bool(log_row['is_partner']) or str(log_row['user_tier']).lower() == 'p'
+        if channel_type == 'main' and is_partner_post:
+            return jsonify({'error': 'Action blocked: Verified Partners are allowed to advertise in the Main Channel.'}), 400
+
+        target_uid = int(log_row['user_id'])
+        if get_user_role(target_uid) != 'user':
+            return jsonify({'error': 'Cannot timeout a staff member.'}), 400
+
+        staff_prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
+        staff_name = staff_prof['display_name']
+
+        # 1. Attempt to delete live channel message
+        deleted_ok = delete_telegram_channel_message(channel_type, log_row['channel_id'], int(log_row['message_id']))
+
+        # 2. Apply 1-week (10080 minutes) timeout
+        minutes = 10080
+        reason = (
+            "Posted ad in Confession channel"
+            if channel_type == 'main'
+            else "Posted confession in Ad channel"
+        )
+        now = time.time()
+        expiry = now + (minutes * 60)
+        timeouts = load_timeouts()
+        timeouts[target_uid] = {'expiry': expiry, 'reason': reason}
+        save_timeouts(timeouts)
+
+        # 3. Clear user's pending queues in both bots
+        cleared_count = clear_user_pending_queues(target_uid)
+
+        # 4. Stamp log record to prevent double-punishment
+        action_label = "Deleted + 1-Week Timeout" if deleted_ok else "1-Week Timeout (Post already deleted)"
+        conn.execute(
+            "UPDATE post_logs SET actioned_by = ?, actioned_by_name = ?, action_taken = ?, actioned_at = ? WHERE id = ?",
+            (tg_user['id'], staff_name, action_label, now, log_id)
+        )
+        conn.commit()
+
+    duration_str = format_duration(minutes * 60)
+
+    # 5. Notify the timed-out user (with appeal button)
+    notify_user(
+        target_uid,
+        f"📢 <b>Timeout Notice</b>\n"
+        f"Your post was removed and you have been timed out for <b>{duration_str}</b>.\n"
+        f"<b>Reason:</b> {html.escape(reason)}\n\n"
+        f"💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>\n"
+        f"🎫 <i>If you believe this was a mistake, tap the button below or send /ticket to submit an appeal.</i>",
+        bypass_cooldown=True,
+        include_ticket_btn=True
+    )
+
+    # 6. Audit logs
+    log_dashboard_action(
+        "Combo Delete + Timeout",
+        tg_user,
+        target_uid,
+        f"{reason} (Msg #{log_row['message_id']} {'deleted' if deleted_ok else 'not found'}, cleared {cleared_count} queued)",
+        duration_str
+    )
+
+    return jsonify({
+        'ok': True,
+        'deleted': deleted_ok,
+        'cleared_queue': cleared_count,
+        'action_taken': action_label,
+        'actioned_by_name': staff_name,
+        'actioned_at': now
+    })
+
+
+# ==========================================
+# MODERATION TAB API (TIMEOUTS, BANS, BANNED WORDS)
+# ==========================================
+
+@app.route('/api/mod/timeouts', methods=['GET'])
+@require_telegram_auth
+def api_list_timeouts(tg_user):
+    role = tg_user['role']
+    if not is_staff_role(role):
+        return jsonify({'error': 'Staff only.'}), 403
+
+    owner_view = is_owner_role(role)
+    timeouts = load_timeouts()
+    now = time.time()
+
+    with get_db() as conn:
+        dir_map = get_directory_map(conn) if owner_view else {}
+
+    items = []
+    for uid, data in sorted(timeouts.items(), key=lambda x: float(x[1]['expiry'])):
+        rem = float(data['expiry']) - now
+        if rem <= 0:
+            continue
+        info = dir_map.get(uid, {}) if owner_view else {}
+        items.append({
+            'user_id': uid,
+            'user_name': info.get('user_name') if owner_view else None,
+            'username': info.get('username') if owner_view else None,
+            'expiry': float(data['expiry']),
+            'remaining_str': format_duration(rem),
+            'reason': str(data['reason'])
+        })
+    return jsonify({'timeouts': items})
+
+
+@app.route('/api/mod/timeouts', methods=['POST'])
+@require_telegram_auth
+def api_add_timeout(tg_user):
+    if not is_staff_role(tg_user['role']):
+        return jsonify({'error': 'Staff only.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    try:
+        target_uid = int(data.get('user_id'))
+        minutes = int(data.get('minutes'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Valid User ID and Minutes are required.'}), 400
+
+    if minutes <= 0:
+        return jsonify({'error': 'Minutes must be greater than 0.'}), 400
+    if get_user_role(target_uid) != 'user':
+        return jsonify({'error': 'Cannot timeout a staff member.'}), 400
+
+    reason = (data.get('reason') or 'No reason provided.').strip()[:300]
+    expiry = time.time() + (minutes * 60)
+
+    timeouts = load_timeouts()
+    timeouts[target_uid] = {'expiry': expiry, 'reason': reason}
+    save_timeouts(timeouts)
+    cleared = clear_user_pending_queues(target_uid)
+
+    duration_str = format_duration(minutes * 60)
+    notify_user(
+        target_uid,
+        f"📢 <b>Timeout Notice</b>\n"
+        f"You have been timed out for <b>{duration_str}</b>.\n"
+        f"<b>Reason:</b> {html.escape(reason)}\n\n"
+        f"💡 <i>Tip: You can instantly lift this timeout by purchasing a 'Clear Timeout' pass for 200 Stars in our store: {SUB_BOT_URL}</i>\n"
+        f"🎫 <i>If you believe this was a mistake, tap the button below or send /ticket to submit an appeal.</i>",
+        bypass_cooldown=True,
+        include_ticket_btn=True
+    )
+    log_dashboard_action("Timeout", tg_user, target_uid, f"{reason} (Cleared {cleared} queued)", duration_str)
+    return jsonify({'ok': True, 'user_id': target_uid, 'duration': duration_str})
+
+
+@app.route('/api/mod/timeouts/<int:target_id>', methods=['DELETE'])
+@require_telegram_auth
+def api_lift_timeout(tg_user, target_id: int):
+    if not is_staff_role(tg_user['role']):
+        return jsonify({'error': 'Staff only.'}), 403
+
+    timeouts = load_timeouts()
+    if target_id not in timeouts:
+        return jsonify({'error': 'User does not have an active timeout.'}), 404
+
+    del timeouts[target_id]
+    save_timeouts(timeouts)
+
+    notify_user(
+        target_id,
+        "✅ <b>Timeout Lifted</b>\nYour timeout has been removed early by staff. You may post again.",
+        bypass_cooldown=True
+    )
+    log_dashboard_action("Remove Timeout", tg_user, target_id, "Timeout lifted via dashboard")
+    return jsonify({'ok': True, 'user_id': target_id})
+
+
+@app.route('/api/mod/bans', methods=['GET'])
+@require_telegram_auth
+def api_list_bans(tg_user):
+    role = tg_user['role']
+    if not is_admin_or_owner_role(role):
+        return jsonify({'error': 'Admins or Owner only.'}), 403
+
+    owner_view = is_owner_role(role)
+    banned = load_banned_users()
+    with get_db() as conn:
+        dir_map = get_directory_map(conn) if owner_view else {}
+
+    items = []
+    for uid, reason in sorted(banned.items()):
+        info = dir_map.get(uid, {}) if owner_view else {}
+        items.append({
+            'user_id': uid,
+            'user_name': info.get('user_name') if owner_view else None,
+            'username': info.get('username') if owner_view else None,
+            'reason': reason
+        })
+    return jsonify({'bans': items})
+
+
+@app.route('/api/mod/bans', methods=['POST'])
+@require_telegram_auth
+def api_ban_user(tg_user):
+    if not is_admin_or_owner_role(tg_user['role']):
+        return jsonify({'error': 'Admins or Owner only.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    try:
+        target_uid = int(data.get('user_id'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Valid User ID is required.'}), 400
+
+    if get_user_role(target_uid) != 'user':
+        return jsonify({'error': 'Cannot ban a staff member.'}), 400
+
+    reason = (data.get('reason') or 'No reason provided.').strip()[:300]
+    banned = load_banned_users()
+    banned[target_uid] = reason
+    save_banned_users(banned)
+    cleared = clear_user_pending_queues(target_uid)
+
+    notify_user(
+        target_uid,
+        f"🚫 <b>Permanent Ban Notice</b>\n"
+        f"You have been permanently banned.\n"
+        f"<b>Reason:</b> {html.escape(reason)}\n\n"
+        f"🎫 <i>If you want to submit an appeal, tap the button below or send /ticket.</i>",
+        bypass_cooldown=True,
+        include_ticket_btn=True
+    )
+    log_dashboard_action("Ban", tg_user, target_uid, f"{reason} (Cleared {cleared} queued)")
+    return jsonify({'ok': True, 'user_id': target_uid})
+
+
+@app.route('/api/mod/bans/<int:target_id>', methods=['DELETE'])
+@require_telegram_auth
+def api_unban_user(tg_user, target_id: int):
+    if not is_admin_or_owner_role(tg_user['role']):
+        return jsonify({'error': 'Admins or Owner only.'}), 403
+
+    banned = load_banned_users()
+    if target_id not in banned:
+        return jsonify({'error': 'User is not banned.'}), 404
+
+    del banned[target_id]
+    save_banned_users(banned)
+
+    notify_user(
+        target_id,
+        "✅ <b>Ban Lifted</b>\nYour ban has been lifted by an administrator.",
+        bypass_cooldown=True
+    )
+    log_dashboard_action("Unban", tg_user, target_id, "Ban lifted via dashboard")
+    return jsonify({'ok': True, 'user_id': target_id})
+
+
+@app.route('/api/mod/words', methods=['GET'])
+@require_telegram_auth
+def api_list_words(tg_user):
+    if not is_admin_or_owner_role(tg_user['role']):
+        return jsonify({'error': 'Admins or Owner only.'}), 403
+    return jsonify({'words': sorted(load_banned_words())})
+
+
+@app.route('/api/mod/words', methods=['POST'])
+@require_telegram_auth
+def api_add_word(tg_user):
+    if not is_admin_or_owner_role(tg_user['role']):
+        return jsonify({'error': 'Admins or Owner only.'}), 403
+    data = request.get_json(silent=True) or {}
+    word = (data.get('word') or '').strip().lower()
+    if not word:
+        return jsonify({'error': 'Please enter a word.'}), 400
+    words = load_banned_words()
+    words.add(word)
+    save_banned_words(words)
+    return jsonify({'ok': True, 'words': sorted(words)})
+
+
+@app.route('/api/mod/words', methods=['DELETE'])
+@require_telegram_auth
+def api_remove_word(tg_user):
+    if not is_admin_or_owner_role(tg_user['role']):
+        return jsonify({'error': 'Admins or Owner only.'}), 403
+    data = request.get_json(silent=True) or {}
+    word = (data.get('word') or '').strip().lower()
+    if not word:
+        return jsonify({'error': 'Word is required.'}), 400
+    words = load_banned_words()
+    words.discard(word)
+    save_banned_words(words)
+    return jsonify({'ok': True, 'words': sorted(words)})
+
+
+# ==========================================
+# OWNER-ONLY: ACTIVE SUBSCRIBERS MANAGEMENT
+# ==========================================
+
+@app.route('/api/owner/subscribers', methods=['GET'])
+@require_telegram_auth
+def api_list_subscribers(tg_user):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    now = time.time()
+    subs_by_uid: Dict[int, Dict[str, Any]] = {}
+
+    with get_db() as conn:
+        dir_map = get_directory_map(conn)
+
+        # 1. Read structured subscription records from SQLite
+        for row in conn.execute("SELECT * FROM subscriptions WHERE expiry > ?", (now,)).fetchall():
+            uid = int(row['user_id'])
+            t_code = (row['tier'] or 'b').lower()
+            if t_code == 'partner':
+                t_code = 'p'
+            t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
+            d_info = dir_map.get(uid, {})
+            rem_sec = max(0.0, float(row['expiry']) - now)
+            subs_by_uid[uid] = {
+                'user_id': uid,
+                'user_name': row['user_name'] or d_info.get('user_name') or f"User {uid}",
+                'username': row['username'] or d_info.get('username') or '',
+                'tier': t_code,
+                'tier_name': t_meta['name'],
+                'tier_code': t_meta['code'],
+                'method': row['method'] or 'Legacy',
+                'duration_days': int(row['duration_days']),
+                'started_at': float(row['started_at']),
+                'expiry': float(row['expiry']),
+                'remaining_seconds': rem_sec,
+                'remaining_str': format_duration(rem_sec)
+            }
+
+        # 2. Merge any active Legacy entries from active_subscriptions.txt not yet in SQLite
+        sub_txt_path = os.path.join(SCRIPT_DIR, 'active_subscriptions.txt')
+        if os.path.exists(sub_txt_path):
+            try:
+                with open(sub_txt_path, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        raw = line.strip()
+                        if not raw or ',' not in raw:
+                            continue
+                        parts = raw.split(',')
+                        if len(parts) < 3 or not parts[0].isdigit():
+                            continue
+                        uid = int(parts[0])
+                        exp = float(parts[2])
+                        if exp <= now:
+                            continue
+                        t_code = parts[1].strip().lower()
+                        if t_code == 'tier1':
+                            t_code = 's'
+                        elif t_code == 'tier2':
+                            t_code = 'a'
+                        elif t_code == 'club':
+                            t_code = 'c+'
+                        elif t_code == 'partner':
+                            t_code = 'p'
+
+                        if uid not in subs_by_uid or exp > subs_by_uid[uid]['expiry']:
+                            t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
+                            d_info = dir_map.get(uid, {})
+                            rem_sec = max(0.0, exp - now)
+                            subs_by_uid[uid] = {
+                                'user_id': uid,
+                                'user_name': d_info.get('user_name') or f"User {uid}",
+                                'username': d_info.get('username') or '',
+                                'tier': t_code,
+                                'tier_name': t_meta['name'],
+                                'tier_code': t_meta['code'],
+                                'method': 'Partner' if t_code == 'p' else 'Legacy',
+                                'duration_days': None,
+                                'started_at': None,
+                                'expiry': exp,
+                                'remaining_seconds': rem_sec,
+                                'remaining_str': format_duration(rem_sec)
+                            }
+            except Exception:
+                pass
+
+    ordered = sorted(subs_by_uid.values(), key=lambda x: x['expiry'])
+    return jsonify({'subscribers': ordered})
+
+
+@app.route('/api/owner/subscribers', methods=['POST'])
+@require_telegram_auth
+def api_grant_subscriber(tg_user):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    try:
+        target_uid = int(data.get('user_id'))
+        days = int(data.get('days'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Valid User ID and Days are required.'}), 400
+
+    tier_code = (data.get('tier') or '').strip().lower()
+    if tier_code == 'partner':
+        tier_code = 'p'
+    if tier_code not in TIER_META or tier_code == 'b':
+        return jsonify({'error': 'Invalid tier code. Choose b+, a, s, c+, c, or p.'}), 400
+    if days <= 0:
+        return jsonify({'error': 'Days must be greater than 0.'}), 400
+
+    now = time.time()
+    expiry = now + (days * 86400)
+    method = 'Partner' if tier_code == 'p' else 'Gift'
+    t_meta = TIER_META[tier_code]
+
+    sync_active_subscriptions_txt(target_uid, tier_code, expiry)
+    with get_db() as conn:
+        row = conn.execute("SELECT user_name, username FROM user_directory WHERE user_id = ?", (target_uid,)).fetchone()
+        u_name = row['user_name'] if row else ''
+        u_handle = row['username'] if row else ''
+        conn.execute(
+            "INSERT INTO subscriptions (user_id, user_name, username, tier, method, duration_days, started_at, expiry) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "user_name = CASE WHEN excluded.user_name != '' THEN excluded.user_name ELSE subscriptions.user_name END, "
+            "username = CASE WHEN excluded.username != '' THEN excluded.username ELSE subscriptions.username END, "
+            "tier = excluded.tier, method = excluded.method, duration_days = excluded.duration_days, "
+            "started_at = excluded.started_at, expiry = excluded.expiry",
+            (target_uid, u_name, u_handle, tier_code, method, days, now, expiry)
+        )
+        conn.commit()
+
+    if tier_code == 'p':
+        notify_user(
+            target_uid,
+            f"🤝 <b>Partner Access Activated!</b>\nThe Developer has granted you <b>Partner</b> access for {days} days. "
+            f"You can advertise directly in the Main Channel with instant posting and unlimited media.",
+            bypass_cooldown=True
+        )
+    else:
+        notify_user(
+            target_uid,
+            f"🎁 <b>You've received a gift!</b>\nThe Developer has granted you <b>{t_meta['name']} ({t_meta['code']})</b> access for {days} days.",
+            bypass_cooldown=True
+        )
+
+    log_dashboard_action("Grant Subscription", tg_user, target_uid, f"Granted {t_meta['name']} ({method})", f"{days} days")
+    return jsonify({'ok': True, 'user_id': target_uid, 'tier': tier_code, 'expiry': expiry})
+
+
+@app.route('/api/owner/subscribers/<int:target_id>/extend', methods=['POST'])
+@require_telegram_auth
+def api_extend_subscriber(tg_user, target_id: int):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    try:
+        add_days = int(data.get('days'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Valid number of days is required.'}), 400
+    if add_days <= 0:
+        return jsonify({'error': 'Days to add must be greater than 0.'}), 400
+
+    now = time.time()
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (target_id,)).fetchone()
+        dir_row = conn.execute("SELECT user_name, username FROM user_directory WHERE user_id = ?", (target_id,)).fetchone()
+        u_name = (row['user_name'] if row and row['user_name'] else (dir_row['user_name'] if dir_row else ''))
+        u_handle = (row['username'] if row and row['username'] else (dir_row['username'] if dir_row else ''))
+
+        tier_code = None
+        method = 'Legacy'
+        started_at = now
+        cur_duration = 0
+        cur_expiry = now
+
+        if row and float(row['expiry']) > now:
+            tier_code = row['tier']
+            method = row['method']
+            started_at = float(row['started_at'])
+            cur_duration = int(row['duration_days'])
+            cur_expiry = float(row['expiry'])
+        else:
+            # Check legacy txt file
+            sub_txt_path = os.path.join(SCRIPT_DIR, 'active_subscriptions.txt')
+            if os.path.exists(sub_txt_path):
+                with open(sub_txt_path, 'r', encoding='utf-8') as f:
+                    for line in f:
+                        parts = line.strip().split(',')
+                        if len(parts) >= 3 and parts[0].isdigit() and int(parts[0]) == target_id and float(parts[2]) > now:
+                            tier_code = parts[1].lower()
+                            if tier_code == 'partner':
+                                tier_code = 'p'
+                            cur_expiry = float(parts[2])
+                            cur_duration = max(1, int((cur_expiry - now) // 86400))
+                            method = 'Partner' if tier_code == 'p' else 'Legacy'
+
+        if not tier_code:
+            return jsonify({'error': 'No active subscription found for this user.'}), 404
+
+        new_expiry = cur_expiry + (add_days * 86400)
+        new_duration = cur_duration + add_days
+
+        conn.execute(
+            "INSERT INTO subscriptions (user_id, user_name, username, tier, method, duration_days, started_at, expiry) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "user_name = excluded.user_name, username = excluded.username, tier = excluded.tier, "
+            "method = excluded.method, duration_days = excluded.duration_days, started_at = excluded.started_at, expiry = excluded.expiry",
+            (target_id, u_name, u_handle, tier_code, method, new_duration, started_at, new_expiry)
+        )
+        conn.commit()
+
+    sync_active_subscriptions_txt(target_id, tier_code, new_expiry)
+    t_meta = TIER_META.get(tier_code, {'name': tier_code.upper(), 'code': tier_code.upper()})
+    expiry_str = datetime.datetime.fromtimestamp(new_expiry, TIMEZONE).strftime('%Y-%m-%d %I:%M %p')
+
+    notify_user(
+        target_id,
+        f"➕ <b>Subscription Extended!</b>\nYour <b>{t_meta['name']} ({t_meta['code']})</b> access has been extended by <b>{add_days} days</b>.\n"
+        f"📅 <b>New Expiry:</b> {expiry_str}",
+        bypass_cooldown=True
+    )
+    log_dashboard_action("Extend Subscription", tg_user, target_id, f"Extended {t_meta['name']} by {add_days} days", f"+{add_days} days")
+    return jsonify({'ok': True, 'user_id': target_id, 'new_expiry': new_expiry})
+
+
+@app.route('/api/owner/subscribers/<int:target_id>', methods=['DELETE'])
+@require_telegram_auth
+def api_revoke_subscriber(tg_user, target_id: int):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    reason = (data.get('reason') or 'Revoked by Developer').strip()[:300]
+
+    sync_active_subscriptions_txt(target_id, None, None)
+    with get_db() as conn:
+        conn.execute("DELETE FROM subscriptions WHERE user_id = ?", (target_id,))
+        conn.commit()
+
+    notify_user(
+        target_id,
+        f"⚠️ <b>Subscription Revoked</b>\nYour subscription has been revoked by the Developer.\n<b>Reason:</b> {html.escape(reason)}",
+        bypass_cooldown=True
+    )
+    log_dashboard_action("Revoke Subscription", tg_user, target_id, reason)
+    return jsonify({'ok': True, 'user_id': target_id})
+
+
+# ==========================================
+# OWNER-ONLY: SILENT WATCHLIST MANAGEMENT
+# ==========================================
+
+@app.route('/api/owner/watchlist', methods=['GET'])
+@require_telegram_auth
+def api_list_watchlist(tg_user):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    watched = sorted(load_id_file('watched_users.txt'))
+    with get_db() as conn:
+        dir_map = get_directory_map(conn)
+
+    items = []
+    for uid in watched:
+        info = dir_map.get(uid, {})
+        items.append({
+            'user_id': uid,
+            'user_name': info.get('user_name') or f"User {uid}",
+            'username': info.get('username') or ''
+        })
+    return jsonify({'watchlist': items})
+
+
+@app.route('/api/owner/watchlist/<int:target_id>', methods=['POST'])
+@require_telegram_auth
+def api_watch_user(tg_user, target_id: int):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+    watched = load_id_file('watched_users.txt')
+    watched.add(target_id)
+    save_id_file('watched_users.txt', watched)
+    return jsonify({'ok': True, 'user_id': target_id, 'is_watched': True})
+
+
+@app.route('/api/owner/watchlist/<int:target_id>', methods=['DELETE'])
+@require_telegram_auth
+def api_unwatch_user(tg_user, target_id: int):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+    watched = load_id_file('watched_users.txt')
+    watched.discard(target_id)
+    save_id_file('watched_users.txt', watched)
+    return jsonify({'ok': True, 'user_id': target_id, 'is_watched': False})
+
+
+# ==========================================
+# OWNER-ONLY: TEAM & MODERATOR NAME MANAGEMENT
+# ==========================================
+
+@app.route('/api/manager/staff', methods=['GET'])
+@require_telegram_auth
+def api_list_staff(tg_user):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    staff_list: List[Dict[str, Any]] = []
+    with get_db() as conn:
+        dir_map = get_directory_map(conn)
+
+        # Owner first
+        owner_prof = get_staff_profile(conn, OWNER_ID, 'owner')
+        owner_open = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
+            (OWNER_ID,)
+        ).fetchone()['cnt']
+        staff_list.append({
+            'user_id': OWNER_ID,
+            'role': 'owner',
+            'real_name': dir_map.get(OWNER_ID, {}).get('user_name') or '',
+            'username': dir_map.get(OWNER_ID, {}).get('username') or '',
+            'display_name': owner_prof['display_name'],
+            'is_available': bool(owner_prof['is_available']),
+            'open_tickets': owner_open
+        })
+
+        # Admins
+        for uid in sorted(get_admins_only()):
+            prof = get_staff_profile(conn, uid, 'admin')
+            open_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
+                (uid,)
+            ).fetchone()['cnt']
+            staff_list.append({
+                'user_id': uid,
+                'role': 'admin',
+                'real_name': dir_map.get(uid, {}).get('user_name') or '',
+                'username': dir_map.get(uid, {}).get('username') or '',
+                'display_name': prof['display_name'],
+                'is_available': bool(prof['is_available']),
+                'open_tickets': open_cnt
+            })
+
+        # Moderators
+        for uid in sorted(get_moderators_only()):
+            prof = get_staff_profile(conn, uid, 'moderator')
+            open_cnt = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
+                (uid,)
+            ).fetchone()['cnt']
+            staff_list.append({
+                'user_id': uid,
+                'role': 'moderator',
+                'real_name': dir_map.get(uid, {}).get('user_name') or '',
+                'username': dir_map.get(uid, {}).get('username') or '',
+                'display_name': prof['display_name'],
+                'is_available': bool(prof['is_available']),
+                'open_tickets': open_cnt
+            })
+
+    return jsonify({'staff': staff_list})
+
+
+@app.route('/api/manager/staff/<int:target_id>', methods=['POST'])
+@require_telegram_auth
+def api_update_staff(tg_user, target_id: int):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    target_role = get_user_role(target_id)
+    if target_role == 'user':
+        return jsonify({'error': 'Target user is not a staff member.'}), 400
+
+    data = request.get_json(silent=True) or {}
+    display_name = (data.get('display_name') or '').strip()[:40]
+    if not display_name:
+        return jsonify({'error': 'Display name cannot be empty.'}), 400
+    is_avail = 1 if data.get('is_available', True) else 0
+
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO staff_profiles (user_id, display_name, is_available, updated_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET display_name = excluded.display_name, is_available = excluded.is_available, updated_at = excluded.updated_at",
+            (target_id, display_name, is_avail, time.time())
+        )
+        conn.commit()
+
+    return jsonify({'ok': True, 'user_id': target_id, 'display_name': display_name, 'is_available': bool(is_avail)})
+
+
+if __name__ == '__main__':
+    init_db()
+    threading.Thread(target=auto_close_worker, daemon=True).start()
+    print(f"--- Dashboard & Ticket Mini App Backend listening on 0.0.0.0:{TICKET_APP_PORT} ---")
+    serve(app, host='0.0.0.0', port=TICKET_APP_PORT, threads=8)
