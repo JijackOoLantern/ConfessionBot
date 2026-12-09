@@ -96,6 +96,11 @@
     .ticket-meta { font-size: 12px; color: var(--hint); word-break: break-word; }
     .ticket-preview { font-size: 12.5px; color: var(--hint); margin-top: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+    .identity-block { font-size: 12.5px; color: var(--hint); word-break: break-word; }
+    .identity-name { color: var(--text); font-weight: 700; }
+    .identity-handle { color: #60a5fa; font-weight: 600; }
+    .identity-sub { font-size: 11.5px; color: var(--hint); margin-top: 2px; }
+
     .log-body {
       margin: 8px 0; padding: 9px 10px; border-radius: 8px;
       background: var(--bg); border: 1px solid var(--border);
@@ -104,6 +109,12 @@
     .log-photo {
       max-width: 100%; max-height: 260px; border-radius: 8px;
       margin-top: 8px; display: block; cursor: pointer;
+    }
+
+    .action-target-box {
+      margin-top: 8px; padding: 7px 9px; border-radius: 8px;
+      background: var(--bg); border: 1px solid var(--border);
+      font-size: 12px; color: var(--hint);
     }
 
     .badge {
@@ -463,12 +474,48 @@
         <div id="subsContainer"></div>
       </div>
 
-      <!-- TAB 6: TEAM & MOD DISPLAY NAMES (OWNER ONLY) -->
+      <!-- TAB 6: TEAM & STAFF ACTIONS (OWNER ONLY) -->
       <div id="viewTeam" class="content hidden">
-        <div class="card" style="font-size:12.5px; color:var(--hint);">
-          Manage how staff members appear inside ticket chats and their auto-assignment availability. Staff roles sync automatically from <code>admins.txt</code> and <code>moderators.txt</code>.
+        <div class="row-between" style="margin-bottom:8px;">
+          <div class="subtabs" style="margin-bottom:0;">
+            <button class="chip active" id="teamTabProfiles" onclick="switchTeamSubtab('profiles')">👥 Staff Profiles</button>
+            <button class="chip" id="teamTabActions" onclick="switchTeamSubtab('actions')">📜 Staff Actions</button>
+          </div>
+          <button class="btn secondary sm" onclick="refreshCurrentTeamSubtab()">🔄 Refresh</button>
         </div>
-        <div id="staffContainer"></div>
+
+        <!-- SUB: STAFF PROFILES -->
+        <div id="teamPaneProfiles">
+          <div class="card" style="font-size:12.5px; color:var(--hint);">
+            Manage how staff members appear inside ticket chats and their auto-assignment availability. Staff roles sync automatically from <code>admins.txt</code> and <code>moderators.txt</code>.
+          </div>
+          <div id="staffContainer"></div>
+        </div>
+
+        <!-- SUB: STAFF ACTIONS AUDIT LOG -->
+        <div id="teamPaneActions" class="hidden">
+          <div class="card" style="padding:10px;">
+            <label style="margin-top:0;">Filter by Staff Member</label>
+            <select id="actionActorFilter" onchange="loadStaffActions()" style="margin-bottom:8px;">
+              <option value="all">All Staff Members</option>
+            </select>
+
+            <div class="filter-bar" id="actionCategoryChips" style="margin-bottom:8px;">
+              <button class="chip active" data-cat="all" onclick="setActionCategory('all', this)">All</button>
+              <button class="chip" data-cat="deletion" onclick="setActionCategory('deletion', this)">🗑 Deletions</button>
+              <button class="chip" data-cat="timeout" onclick="setActionCategory('timeout', this)">⏱️ Timeouts</button>
+              <button class="chip" data-cat="ban" onclick="setActionCategory('ban', this)">🚫 Bans</button>
+              <button class="chip" data-cat="ticket" onclick="setActionCategory('ticket', this)">🎫 Tickets</button>
+              <button class="chip" data-cat="other" onclick="setActionCategory('other', this)">⚙️ Other</button>
+            </div>
+
+            <input type="text" id="actionSearchInput" placeholder="Search staff, target user, ID, or reason..." oninput="debouncedLoadStaffActions()" />
+          </div>
+          <div class="section-heading" style="margin-top:8px;">
+            <span id="actionsCountLabel">Staff Activity</span>
+          </div>
+          <div id="staffActionsContainer"></div>
+        </div>
       </div>
     </div>
 
@@ -544,11 +591,15 @@
     let TICKET_FILTER = 'all';
     let LOG_CHANNEL = 'main';
     let MOD_SUBTAB = 'timeouts';
+    let TEAM_SUBTAB = 'profiles';
+    let ACTION_CATEGORY = 'all';
+    let STAFF_CACHE = [];
     let ACTIVE_TICKET_ID = null;
     let LAST_MSG_ID = 0;
     let POLL_TIMER = null;
     let TICKET_SEARCH_TIMER = null;
     let LOG_SEARCH_TIMER = null;
+    let ACTION_SEARCH_TIMER = null;
     let MODAL_RESOLVE = null;
 
     function showToast(msg) {
@@ -580,7 +631,28 @@
       return d.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     }
 
-    // Mobile-safe modal helper (replaces window.confirm / window.prompt)
+    // Unified Owner-only identity renderer (Name + @username if available + User ID)
+    function renderUserIdentity(uid, name, username, showIdentity) {
+      if (!showIdentity) {
+        return `<div class="identity-block">User ID: <code>${uid}</code></div>`;
+      }
+      const cleanName = (name || '').trim();
+      const cleanHandle = (username || '').trim().replace(/^@/, '');
+      const nameHtml = cleanName
+        ? `<span class="identity-name">${escapeHtml(cleanName)}</span>`
+        : `<span class="identity-name">User ${uid}</span>`;
+      const handleHtml = cleanHandle
+        ? ` <span class="identity-handle">@${escapeHtml(cleanHandle)}</span>`
+        : ` <span class="ticket-meta">(No username)</span>`;
+      return `
+        <div class="identity-block">
+          <div>${nameHtml}${handleHtml}</div>
+          <div class="identity-sub">ID: <code>${uid}</code></div>
+        </div>
+      `;
+    }
+
+    // Mobile-safe modal helper
     function openModal({ title, desc, showInput = false, inputType = 'text', inputPlaceholder = '', inputValue = '', confirmText = 'Confirm', confirmClass = '' }) {
       return new Promise(resolve => {
         MODAL_RESOLVE = resolve;
@@ -787,7 +859,7 @@
       else if (tabId === 'logs') loadLogs();
       else if (tabId === 'mod') switchModSubtab(MOD_SUBTAB);
       else if (tabId === 'subs') loadSubscribers();
-      else if (tabId === 'team') loadStaff();
+      else if (tabId === 'team') switchTeamSubtab(TEAM_SUBTAB);
     }
 
     function switchModSubtab(subId) {
@@ -837,13 +909,7 @@
         box.innerHTML = logs.map(item => {
           const isPartnerMain = item.channel_type === 'main' && item.is_partner;
           const cardClass = isPartnerMain ? 'card partner-card' : (item.is_watched ? 'card watched-card' : 'card');
-
-          // Identity line: Owner sees name + @username; Admin/Mod see User ID only
-          let identityHtml = `<span>User ID: <code>${item.user_id}</code></span>`;
-          if (PERMS.view_log_identities && item.user_name) {
-            const handle = item.username ? ` (@${escapeHtml(item.username)})` : '';
-            identityHtml = `<span><b>${escapeHtml(item.user_name)}</b>${handle} • <code>${item.user_id}</code></span>`;
-          }
+          const identityHtml = renderUserIdentity(item.user_id, item.user_name, item.username, PERMS.view_log_identities);
 
           const badges = [];
           if (item.is_partner) badges.push('<span class="badge partner">🤝 Verified Partner</span>');
@@ -858,7 +924,6 @@
             ? `<img class="log-photo" src="${item.photo_url}" alt="Post Photo" onclick="openLightbox('${item.photo_url}')" />`
             : '';
 
-          // Action / Stamp area
           let footerHtml = '';
           if (item.action_taken) {
             footerHtml = `<div class="handled-stamp">✅ Handled by ${escapeHtml(item.actioned_by_name || 'Staff')} — ${escapeHtml(item.action_taken)}</div>`;
@@ -875,7 +940,6 @@
             `;
           }
 
-          // Owner quick watchlist toggle
           let watchBtnHtml = '';
           if (PERMS.manage_watchlist) {
             watchBtnHtml = item.is_watched
@@ -889,8 +953,8 @@
                 <span class="ticket-meta">Msg #${item.message_id} • ${formatTime(item.created_at)}</span>
                 <div class="row-wrap">${badges.join('')}</div>
               </div>
-              <div class="row-between" style="margin-top:6px;">
-                <div class="ticket-meta">${identityHtml}</div>
+              <div class="row-between" style="margin-top:6px; align-items:flex-start;">
+                ${identityHtml}
                 ${watchBtnHtml}
               </div>
               ${photoHtml}
@@ -968,7 +1032,7 @@
         box.innerHTML = list.map(t => {
           const staffLine = ME.role === 'user'
             ? `Handled by: ${escapeHtml(t.assigned_name)}`
-            : `User: ${escapeHtml(t.user_name)} (#${t.user_id}) • Assigned: ${escapeHtml(t.assigned_name)}`;
+            : `User: ${escapeHtml(t.user_name)}${t.username ? ' (@' + escapeHtml(t.username) + ')' : ''} (#${t.user_id}) • Assigned: ${escapeHtml(t.assigned_name)}`;
 
           let restrBadges = '';
           if (t.user_restriction) {
@@ -1074,7 +1138,6 @@
         : `Category: ${t.category} • User: ${t.user_name} (${t.username ? '@' + t.username + ' | ' : ''}ID: ${t.user_id}) • Assigned: ${t.assigned_name}`;
       document.getElementById('chatMeta').textContent = userBit;
 
-      // Live Restriction Card for Staff
       const restrBox = document.getElementById('chatRestrictionArea');
       const r = t.user_restriction;
       let restrHtml = '';
@@ -1106,7 +1169,6 @@
       }
       restrBox.innerHTML = restrHtml;
 
-      // Staff ticket actions
       const actBox = document.getElementById('chatActions');
       const btns = [];
       const isManagerRole = ['owner', 'admin', 'manager'].includes(t.assigned_role);
@@ -1129,7 +1191,6 @@
       }
       actBox.innerHTML = btns.join('');
 
-      // Composer vs Locked banner
       const composer = document.getElementById('chatComposer');
       const locked = document.getElementById('chatLockedBanner');
       const internalWrap = document.getElementById('internalToggleWrap');
@@ -1363,16 +1424,14 @@
           return;
         }
         box.innerHTML = list.map(t => {
-          const idLine = (PERMS.view_log_identities && t.user_name)
-            ? `<b>${escapeHtml(t.user_name)}</b> ${t.username ? '(@' + escapeHtml(t.username) + ')' : ''} • <code>${t.user_id}</code>`
-            : `User ID: <code>${t.user_id}</code>`;
+          const idHtml = renderUserIdentity(t.user_id, t.user_name, t.username, PERMS.view_log_identities);
           return `
             <div class="card">
-              <div class="row-between">
-                <div class="ticket-meta">${idLine}</div>
+              <div class="row-between" style="align-items:flex-start;">
+                ${idHtml}
                 <span class="badge watched">${escapeHtml(t.remaining_str)} left</span>
               </div>
-              <div class="ticket-meta" style="margin-top:6px;"><b>Reason:</b> ${escapeHtml(t.reason)}</div>
+              <div class="ticket-meta" style="margin-top:8px;"><b>Reason:</b> ${escapeHtml(t.reason)}</div>
               <div class="row-between" style="margin-top:8px;">
                 <span class="ticket-meta">Ends: ${formatTime(t.expiry)}</span>
                 <button class="btn success sm" onclick="liftTimeout(${t.user_id})">🔓 Lift</button>
@@ -1432,16 +1491,14 @@
           return;
         }
         box.innerHTML = list.map(b => {
-          const idLine = (PERMS.view_log_identities && b.user_name)
-            ? `<b>${escapeHtml(b.user_name)}</b> ${b.username ? '(@' + escapeHtml(b.username) + ')' : ''} • <code>${b.user_id}</code>`
-            : `User ID: <code>${b.user_id}</code>`;
+          const idHtml = renderUserIdentity(b.user_id, b.user_name, b.username, PERMS.view_log_identities);
           return `
             <div class="card">
-              <div class="row-between">
-                <div class="ticket-meta">${idLine}</div>
+              <div class="row-between" style="align-items:flex-start;">
+                ${idHtml}
                 <button class="btn success sm" onclick="unbanUser(${b.user_id})">✅ Unban</button>
               </div>
-              <div class="ticket-meta" style="margin-top:6px;"><b>Reason:</b> ${escapeHtml(b.reason)}</div>
+              <div class="ticket-meta" style="margin-top:8px;"><b>Reason:</b> ${escapeHtml(b.reason)}</div>
             </div>
           `;
         }).join('');
@@ -1553,11 +1610,8 @@
         }
         box.innerHTML = list.map(w => `
           <div class="card">
-            <div class="row-between">
-              <div class="ticket-meta">
-                <b>${escapeHtml(w.user_name)}</b> ${w.username ? '(@' + escapeHtml(w.username) + ')' : ''}<br>
-                ID: <code>${w.user_id}</code>
-              </div>
+            <div class="row-between" style="align-items:flex-start;">
+              ${renderUserIdentity(w.user_id, w.user_name, w.username, true)}
               <button class="btn secondary sm" onclick="removeWatchUser(${w.user_id})">Remove</button>
             </div>
           </div>
@@ -1614,12 +1668,9 @@
 
           return `
             <div class="card ${s.tier === 'p' ? 'partner-card' : ''}">
-              <div class="row-between">
-                <div class="ticket-meta">
-                  <b>${escapeHtml(s.user_name)}</b> ${s.username ? '(@' + escapeHtml(s.username) + ')' : ''}<br>
-                  ID: <code>${s.user_id}</code>
-                </div>
-                <div class="row-wrap">
+              <div class="row-between" style="align-items:flex-start;">
+                ${renderUserIdentity(s.user_id, s.user_name, s.username, true)}
+                <div class="row-wrap" style="justify-content:flex-end;">
                   <span class="badge ${tierClass}">${escapeHtml(s.tier_name)} (${escapeHtml(s.tier_code)})</span>
                   <span class="badge ${methodClass}">${escapeHtml(s.method)}</span>
                 </div>
@@ -1712,43 +1763,96 @@
     }
 
     // ==========================================
-    // OWNER-ONLY: TEAM & MOD DISPLAY NAMES TAB
+    // OWNER-ONLY: TEAM PROFILES & STAFF ACTIONS SUBPAGES
     // ==========================================
+
+    function switchTeamSubtab(subId) {
+      TEAM_SUBTAB = subId;
+      document.getElementById('teamTabProfiles').classList.toggle('active', subId === 'profiles');
+      document.getElementById('teamTabActions').classList.toggle('active', subId === 'actions');
+      document.getElementById('teamPaneProfiles').classList.toggle('hidden', subId !== 'profiles');
+      document.getElementById('teamPaneActions').classList.toggle('hidden', subId !== 'actions');
+
+      if (subId === 'profiles') {
+        loadStaff();
+      } else {
+        if (!STAFF_CACHE.length) {
+          loadStaff().then(() => loadStaffActions());
+        } else {
+          populateStaffActionDropdown();
+          loadStaffActions();
+        }
+      }
+    }
+
+    function refreshCurrentTeamSubtab() {
+      if (TEAM_SUBTAB === 'profiles') loadStaff();
+      else loadStaffActions();
+    }
+
+    function populateStaffActionDropdown() {
+      const sel = document.getElementById('actionActorFilter');
+      const currentVal = sel.value || 'all';
+      const options = ['<option value="all">All Staff Members</option>'];
+      for (const s of STAFF_CACHE) {
+        const realPart = s.real_name ? ` — ${s.real_name}` : '';
+        const handlePart = s.username ? ` (@${s.username})` : '';
+        options.push(
+          `<option value="${s.user_id}">[${s.role.toUpperCase()}] ${escapeHtml(s.display_name)}${escapeHtml(realPart)}${escapeHtml(handlePart)}</option>`
+        );
+      }
+      sel.innerHTML = options.join('');
+      sel.value = currentVal;
+      if (!sel.value) sel.value = 'all';
+    }
+
+    function viewStaffMemberActions(uid) {
+      TEAM_SUBTAB = 'actions';
+      document.getElementById('teamTabProfiles').classList.remove('active');
+      document.getElementById('teamTabActions').classList.add('active');
+      document.getElementById('teamPaneProfiles').classList.add('hidden');
+      document.getElementById('teamPaneActions').classList.remove('hidden');
+
+      populateStaffActionDropdown();
+      document.getElementById('actionActorFilter').value = String(uid);
+      loadStaffActions();
+    }
 
     async function loadStaff() {
       const box = document.getElementById('staffContainer');
       try {
         const data = await apiFetch('/api/manager/staff');
         const list = data.staff || [];
+        STAFF_CACHE = list;
+        populateStaffActionDropdown();
+
         if (!list.length) {
           box.innerHTML = '<div class="empty-state">No staff found.</div>';
           return;
         }
-        box.innerHTML = list.map(s => {
-          const realInfo = s.real_name
-            ? ` • ${escapeHtml(s.real_name)}${s.username ? ' (@' + escapeHtml(s.username) + ')' : ''}`
-            : '';
-          return `
-            <div class="card">
-              <div class="row-between" style="margin-bottom:8px;">
-                <div>
+        box.innerHTML = list.map(s => `
+          <div class="card">
+            <div class="row-between" style="align-items:flex-start; margin-bottom:8px;">
+              <div>
+                <div class="row-wrap" style="margin-bottom:4px;">
                   <span class="role-pill ${s.role}">${s.role}</span>
-                  <span class="ticket-meta" style="margin-left:6px;">ID: <code>${s.user_id}</code>${realInfo}</span>
+                  <span class="ticket-meta">${s.open_tickets} open tickets</span>
                 </div>
-                <span class="ticket-meta">${s.open_tickets} open</span>
+                ${renderUserIdentity(s.user_id, s.real_name, s.username, true)}
               </div>
-              <label style="margin-top:4px;">Display Name (Shown in Ticket Chats)</label>
-              <input type="text" id="staffName_${s.user_id}" value="${escapeHtml(s.display_name)}" maxlength="40" />
-              <div class="row-between" style="margin-top:10px;">
-                <label style="margin:0; display:flex; align-items:center; gap:6px; color:var(--text);">
-                  <input type="checkbox" id="staffAvail_${s.user_id}" ${s.is_available ? 'checked' : ''} />
-                  Available for auto-assign
-                </label>
-                <button class="btn sm" onclick="saveStaff(${s.user_id})">Save</button>
-              </div>
+              <button class="btn secondary sm" onclick="viewStaffMemberActions(${s.user_id})">📜 Actions</button>
             </div>
-          `;
-        }).join('');
+            <label style="margin-top:4px;">Display Name (Shown in Ticket Chats)</label>
+            <input type="text" id="staffName_${s.user_id}" value="${escapeHtml(s.display_name)}" maxlength="40" />
+            <div class="row-between" style="margin-top:10px;">
+              <label style="margin:0; display:flex; align-items:center; gap:6px; color:var(--text);">
+                <input type="checkbox" id="staffAvail_${s.user_id}" ${s.is_available ? 'checked' : ''} />
+                Available for auto-assign
+              </label>
+              <button class="btn sm" onclick="saveStaff(${s.user_id})">Save</button>
+            </div>
+          </div>
+        `).join('');
       } catch (e) {
         box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
       }
@@ -1765,8 +1869,107 @@
           body: JSON.stringify({ display_name: name, is_available: avail })
         });
         showToast('Staff profile updated!');
+        loadStaff();
       } catch (e) {
         showToast(e.message);
+      }
+    }
+
+    function setActionCategory(cat, btnEl) {
+      ACTION_CATEGORY = cat;
+      document.querySelectorAll('#actionCategoryChips .chip').forEach(c => c.classList.remove('active'));
+      btnEl.classList.add('active');
+      loadStaffActions();
+    }
+
+    function debouncedLoadStaffActions() {
+      clearTimeout(ACTION_SEARCH_TIMER);
+      ACTION_SEARCH_TIMER = setTimeout(loadStaffActions, 250);
+    }
+
+    function getActionBadgeMeta(cat) {
+      if (cat === 'combo') return { cls: 'danger', icon: '⚡' };
+      if (cat === 'deletion') return { cls: 'danger', icon: '🗑' };
+      if (cat === 'timeout') return { cls: 'watched', icon: '⏱️' };
+      if (cat === 'ban') return { cls: 'danger', icon: '🚫' };
+      if (cat === 'ticket') return { cls: 'open', icon: '🎫' };
+      if (cat === 'subscription') return { cls: 'gift', icon: '💎' };
+      if (cat === 'word') return { cls: 'legacy', icon: '🤬' };
+      return { cls: 'legacy', icon: '⚙️' };
+    }
+
+    function formatSourceLabel(src) {
+      if (src === 'main_bot') return 'Main Bot';
+      if (src === 'market_bot') return 'Market Bot';
+      return 'Dashboard';
+    }
+
+    async function loadStaffActions() {
+      const box = document.getElementById('staffActionsContainer');
+      box.innerHTML = '<div class="empty-state">Loading staff actions...</div>';
+      try {
+        const actorId = encodeURIComponent(document.getElementById('actionActorFilter').value || 'all');
+        const q = encodeURIComponent(document.getElementById('actionSearchInput').value.trim());
+        const data = await apiFetch(`/api/owner/staff_actions?actor_id=${actorId}&category=${ACTION_CATEGORY}&q=${q}`);
+        const list = data.actions || [];
+
+        document.getElementById('actionsCountLabel').textContent = `Staff Activity (${list.length})`;
+        if (!list.length) {
+          box.innerHTML = '<div class="empty-state">No staff actions recorded for this filter yet.</div>';
+          return;
+        }
+
+        box.innerHTML = list.map(a => {
+          const badge = getActionBadgeMeta(a.action_category);
+          const actorReal = a.actor_name ? escapeHtml(a.actor_name) : `User ${a.actor_id}`;
+          const actorHandle = a.actor_username ? ` <span class="identity-handle">@${escapeHtml(a.actor_username)}</span>` : '';
+          const channelTag = a.channel_type
+            ? `<span class="badge open">${a.channel_type === 'market' ? '🛒 Market' : '✏️ Main'}</span>`
+            : '';
+          const durTag = a.duration
+            ? `<span class="badge watched">⏳ ${escapeHtml(a.duration)}</span>`
+            : '';
+
+          let targetHtml = '';
+          if (a.target_id !== null && a.target_id !== undefined) {
+            const tName = a.target_name ? escapeHtml(a.target_name) : `User ${a.target_id}`;
+            const tHandle = a.target_username ? ` <span class="identity-handle">@${escapeHtml(a.target_username)}</span>` : ' <span>(No username)</span>';
+            targetHtml = `
+              <div class="action-target-box">
+                <b>Target:</b> <span class="identity-name">${tName}</span>${tHandle} • ID: <code>${a.target_id}</code>
+              </div>
+            `;
+          }
+
+          return `
+            <div class="card">
+              <div class="row-between">
+                <div class="row-wrap">
+                  <span class="badge ${badge.cls}">${badge.icon} ${escapeHtml(a.action_type)}</span>
+                  ${channelTag}
+                  ${durTag}
+                </div>
+                <span class="ticket-meta">${formatTime(a.created_at)}</span>
+              </div>
+
+              <div style="margin-top:8px;">
+                <div class="row-wrap" style="margin-bottom:2px;">
+                  <span class="role-pill ${escapeHtml(a.actor_role)}">${escapeHtml(a.actor_role)}</span>
+                  <span class="identity-name">${escapeHtml(a.actor_display_name)}</span>
+                  <span class="badge legacy">${escapeHtml(formatSourceLabel(a.source))}</span>
+                </div>
+                <div class="identity-sub">
+                  By: ${actorReal}${actorHandle} • ID: <code>${a.actor_id}</code>
+                </div>
+              </div>
+
+              ${targetHtml}
+              ${a.details ? `<div class="log-body" style="margin-bottom:0; font-size:12.5px;">${escapeHtml(a.details)}</div>` : ''}
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
       }
     }
 
