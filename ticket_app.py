@@ -18,6 +18,13 @@ import pytz
 from flask import Flask, request, jsonify, send_from_directory, abort, Response
 from waitress import serve
 
+# Ensure logs appear immediately in journalctl
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+except Exception:
+    pass
+
 # Lock working directory to /root/ConfessionBot so shared .env and data files are found
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 os.chdir(SCRIPT_DIR)
@@ -40,7 +47,7 @@ LOG_CHANNEL_ID = (os.environ.get('LOG_CHANNEL_ID') or '').strip()
 MOD_LOG_CHANNEL_ID = (os.environ.get('MOD_LOG_CHANNEL_ID') or '').strip()
 
 if not BOT_TOKEN or not OWNER_ID_STR:
-    print("CRITICAL ERROR: BOT_TOKEN and OWNER_ID must be set in .env")
+    print("CRITICAL ERROR: BOT_TOKEN and OWNER_ID must be set in .env", flush=True)
     sys.exit(1)
 
 VALID_BOT_TOKENS = [t for t in (BOT_TOKEN, MARKET_BOT_TOKEN) if t]
@@ -62,9 +69,12 @@ MAX_OPEN_TICKETS_PER_USER = 2
 NOTIFY_COOLDOWN_SECONDS = 15
 AUTO_CLOSE_HOURS = 48
 
-# Cache failed Telegram getChat lookups for 30 minutes to avoid slowing down page loads
+# Background Telegram identity resolver state
 TG_LOOKUP_FAIL_CACHE: Dict[int, float] = {}
 TG_LOOKUP_RETRY_SECONDS = 1800
+IDENTITY_QUEUE: Set[int] = set()
+IDENTITY_LOCK = threading.Lock()
+IDENTITY_EVENT = threading.Event()
 
 CATEGORIES = [
     "Report a Post",
@@ -256,63 +266,126 @@ def get_directory_map(conn: sqlite3.Connection) -> Dict[int, Dict[str, str]]:
     return result
 
 
-def resolve_user_identity(
-    conn: sqlite3.Connection,
-    user_id: int,
-    dir_map: Dict[int, Dict[str, str]],
-    fetch_budget: Optional[List[int]] = None
-) -> Dict[str, str]:
-    """
-    Returns {'user_name': ..., 'username': ...} for Owner-only views.
-    Uses local user_directory first, then falls back to Telegram getChat API and caches the result.
-    """
-    uid = int(user_id)
-    existing = dir_map.get(uid)
-    if existing and (existing.get('user_name') or existing.get('username')):
-        return existing
-
-    if uid <= 0:
-        return {'user_name': '', 'username': ''}
-
-    # Check live fetch budget so a long list never stalls
-    if fetch_budget is not None and fetch_budget[0] <= 0:
-        return existing or {'user_name': '', 'username': ''}
-
+def queue_identity_lookups(uids: List[int]):
+    """Queues missing user IDs for non-blocking background Telegram getChat lookup."""
     now = time.time()
-    last_fail = TG_LOOKUP_FAIL_CACHE.get(uid)
-    if last_fail and (now - last_fail) < TG_LOOKUP_RETRY_SECONDS:
-        return existing or {'user_name': '', 'username': ''}
+    added = False
+    with IDENTITY_LOCK:
+        for uid in uids:
+            try:
+                u = int(uid)
+            except (TypeError, ValueError):
+                continue
+            if u <= 0:
+                continue
+            last_fail = TG_LOOKUP_FAIL_CACHE.get(u)
+            if last_fail and (now - last_fail) < TG_LOOKUP_RETRY_SECONDS:
+                continue
+            if u not in IDENTITY_QUEUE:
+                IDENTITY_QUEUE.add(u)
+                added = True
+    if added:
+        IDENTITY_EVENT.set()
 
-    if fetch_budget is not None:
-        fetch_budget[0] -= 1
+
+def identity_resolver_worker():
+    """Background thread that resolves Telegram Names & @usernames without slowing down page loads."""
+    while True:
+        IDENTITY_EVENT.wait(timeout=10.0)
+        IDENTITY_EVENT.clear()
+
+        while True:
+            with IDENTITY_LOCK:
+                if not IDENTITY_QUEUE:
+                    break
+                batch = list(IDENTITY_QUEUE)[:25]
+                for u in batch:
+                    IDENTITY_QUEUE.discard(u)
+
+            try:
+                with get_db() as conn:
+                    dir_map = get_directory_map(conn)
+                    to_fetch = [
+                        u for u in batch
+                        if not (dir_map.get(u, {}).get('user_name') or dir_map.get(u, {}).get('username'))
+                    ]
+
+                if not to_fetch:
+                    continue
+
+                with httpx.Client(timeout=4.0) as client:
+                    for uid in to_fetch:
+                        found = False
+                        now = time.time()
+                        for token in VALID_BOT_TOKENS:
+                            try:
+                                resp = client.get(
+                                    f"https://api.telegram.org/bot{token}/getChat",
+                                    params={'chat_id': uid}
+                                )
+                                data = resp.json()
+                                if data.get('ok') and data.get('result'):
+                                    res = data['result']
+                                    first = str(res.get('first_name') or '').strip()
+                                    last = str(res.get('last_name') or '').strip()
+                                    full_name = f"{first} {last}".strip()
+                                    username = str(res.get('username') or '').strip()
+                                    if full_name or username:
+                                        with get_db() as conn:
+                                            conn.execute(
+                                                "INSERT INTO user_directory (user_id, user_name, username, updated_at) VALUES (?, ?, ?, ?) "
+                                                "ON CONFLICT(user_id) DO UPDATE SET user_name = excluded.user_name, username = excluded.username, updated_at = excluded.updated_at",
+                                                (uid, full_name, username, now)
+                                            )
+                                            conn.execute(
+                                                "UPDATE subscriptions SET "
+                                                "user_name = CASE WHEN user_name IS NULL OR user_name = '' THEN ? ELSE user_name END, "
+                                                "username = CASE WHEN username IS NULL OR username = '' THEN ? ELSE username END "
+                                                "WHERE user_id = ?",
+                                                (full_name, username, uid)
+                                            )
+                                            conn.commit()
+                                        TG_LOOKUP_FAIL_CACHE.pop(uid, None)
+                                        found = True
+                                        break
+                            except Exception:
+                                continue
+
+                        if not found:
+                            TG_LOOKUP_FAIL_CACHE[uid] = now
+                        time.sleep(0.05)
+            except Exception as e:
+                print(f"Identity resolver worker error: {e}", flush=True)
+
+
+def preload_existing_identities():
+    """Queues all existing staff, banned, timed-out, watched, and subscribed user IDs at startup."""
+    uids: Set[int] = {OWNER_ID}
+    uids.update(load_id_file('admins.txt'))
+    uids.update(load_id_file('moderators.txt'))
+    uids.update(load_id_file('watched_users.txt'))
+    uids.update(load_banned_users().keys())
+    uids.update(load_timeouts().keys())
+
+    sub_txt_path = os.path.join(SCRIPT_DIR, 'active_subscriptions.txt')
+    if os.path.exists(sub_txt_path):
+        try:
+            with open(sub_txt_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    parts = line.strip().split(',')
+                    if parts and parts[0].isdigit():
+                        uids.add(int(parts[0]))
+        except Exception:
+            pass
 
     try:
-        with httpx.Client(timeout=3.0) as client:
-            for token in VALID_BOT_TOKENS:
-                resp = client.get(f"https://api.telegram.org/bot{token}/getChat", params={'chat_id': uid})
-                data = resp.json()
-                if data.get('ok') and data.get('result'):
-                    res = data['result']
-                    first = str(res.get('first_name') or '').strip()
-                    last = str(res.get('last_name') or '').strip()
-                    full_name = f"{first} {last}".strip()
-                    username = str(res.get('username') or '').strip()
-                    if full_name or username:
-                        conn.execute(
-                            "INSERT INTO user_directory (user_id, user_name, username, updated_at) VALUES (?, ?, ?, ?) "
-                            "ON CONFLICT(user_id) DO UPDATE SET user_name = excluded.user_name, username = excluded.username, updated_at = excluded.updated_at",
-                            (uid, full_name, username, now)
-                        )
-                        conn.commit()
-                        resolved = {'user_name': full_name, 'username': username}
-                        dir_map[uid] = resolved
-                        TG_LOOKUP_FAIL_CACHE.pop(uid, None)
-                        return resolved
+        with get_db() as conn:
+            for row in conn.execute("SELECT user_id FROM subscriptions").fetchall():
+                uids.add(int(row['user_id']))
     except Exception:
         pass
 
-    TG_LOOKUP_FAIL_CACHE[uid] = now
-    return existing or {'user_name': '', 'username': ''}
+    queue_identity_lookups(list(uids))
 
 
 def record_staff_action(
@@ -356,7 +429,7 @@ def record_staff_action(
             )
             conn.commit()
     except Exception as e:
-        print(f"Record staff action error: {e}")
+        print(f"Record staff action error: {e}", flush=True)
 
 
 # ==========================================
@@ -373,8 +446,8 @@ def load_id_file(filename: str) -> Set[int]:
                     s = line.strip()
                     if s.isdigit():
                         ids.add(int(s))
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"load_id_file({filename}) error: {e}", flush=True)
     return ids
 
 
@@ -425,20 +498,28 @@ def load_timeouts() -> Dict[int, Dict[str, Union[float, str]]]:
     timeouts: Dict[int, Dict[str, Union[float, str]]] = {}
     path = os.path.join(SCRIPT_DIR, 'timeouts.txt')
     now = time.time()
+    if not os.path.exists(path):
+        return timeouts
     try:
-        if os.path.exists(path):
-            with open(path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    if ',' in line:
-                        parts = line.strip().split(',', 2)
-                        if parts[0].isdigit():
-                            uid = int(parts[0])
-                            expiry = float(parts[1])
-                            reason = parts[2] if len(parts) > 2 else "No reason provided."
-                            if expiry > now:
-                                timeouts[uid] = {'expiry': expiry, 'reason': reason}
-    except Exception:
-        pass
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                try:
+                    raw = line.strip()
+                    if not raw or ',' not in raw:
+                        continue
+                    parts = raw.split(',', 2)
+                    uid_str = parts[0].strip()
+                    if not uid_str.isdigit():
+                        continue
+                    uid = int(uid_str)
+                    expiry = float(parts[1].strip())
+                    reason = parts[2].strip() if len(parts) > 2 else "No reason provided."
+                    if expiry > now:
+                        timeouts[uid] = {'expiry': expiry, 'reason': reason or "No reason provided."}
+                except Exception:
+                    continue
+    except Exception as e:
+        print(f"load_timeouts error: {e}", flush=True)
     return timeouts
 
 
@@ -455,18 +536,28 @@ def save_timeouts(timeouts_dict: Dict[int, Dict[str, Union[float, str]]]):
 def load_banned_users() -> Dict[int, str]:
     banned: Dict[int, str] = {}
     path = os.path.join(SCRIPT_DIR, 'banned_users.txt')
+    if not os.path.exists(path):
+        return banned
     try:
-        if os.path.exists(path):
-            with open(path, 'r', encoding='utf-8') as f:
-                for line in f:
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                try:
                     raw = line.strip()
-                    if not raw or ',' not in raw:
+                    if not raw:
                         continue
-                    parts = raw.split(',', 1)
-                    if parts[0].isdigit():
-                        banned[int(parts[0])] = parts[1] if len(parts) > 1 else "No reason provided."
-    except Exception:
-        pass
+                    if ',' in raw:
+                        parts = raw.split(',', 1)
+                        uid_str = parts[0].strip()
+                        reason = parts[1].strip() if len(parts) > 1 else "No reason provided."
+                    else:
+                        uid_str = raw
+                        reason = "No reason provided."
+                    if uid_str.isdigit():
+                        banned[int(uid_str)] = reason or "No reason provided."
+                except Exception:
+                    continue
+    except Exception as e:
+        print(f"load_banned_users error: {e}", flush=True)
     return banned
 
 
@@ -533,12 +624,12 @@ def sync_active_subscriptions_txt(target_uid: int, tier_code: Optional[str] = No
                 if not raw or ',' not in raw:
                     continue
                 parts = raw.split(',')
-                if len(parts) >= 3 and parts[0].isdigit():
-                    if int(parts[0]) == target_uid:
+                if len(parts) >= 3 and parts[0].strip().isdigit():
+                    if int(parts[0].strip()) == target_uid:
                         continue
                     try:
-                        if float(parts[2]) > now:
-                            lines.append(f"{parts[0]},{parts[1]},{parts[2]}\n")
+                        if float(parts[2].strip()) > now:
+                            lines.append(f"{parts[0].strip()},{parts[1].strip()},{parts[2].strip()}\n")
                     except ValueError:
                         continue
     if tier_code is not None and expiry is not None:
@@ -740,7 +831,7 @@ def _send_telegram_bg(chat_id: int, text: str, ticket_id: Optional[int] = None, 
             if resp.status_code != 200 and MARKET_BOT_TOKEN:
                 client.post(f"https://api.telegram.org/bot{MARKET_BOT_TOKEN}/sendMessage", json=payload)
     except Exception as e:
-        print(f"Notification error to {chat_id}: {e}")
+        print(f"Notification error to {chat_id}: {e}", flush=True)
 
 
 def notify_user(recipient_id: int, text: str, ticket_id: Optional[int] = None, bypass_cooldown: bool = False, include_ticket_btn: bool = False):
@@ -791,7 +882,7 @@ def _send_audit_bg(owner_log: str, mod_log: Optional[str] = None):
                     json={'chat_id': MOD_LOG_CHANNEL_ID, 'text': mod_log, 'parse_mode': 'HTML'}
                 )
     except Exception as e:
-        print(f"Audit log send error: {e}")
+        print(f"Audit log send error: {e}", flush=True)
 
 
 def log_dashboard_action(action_type: str, executor: Dict[str, Any], target_id: int, reason: str, duration: Optional[str] = None):
@@ -833,7 +924,7 @@ def delete_telegram_channel_message(channel_type: str, channel_id: str, message_
             data = resp.json()
             return bool(data.get('ok'))
     except Exception as e:
-        print(f"Delete channel message error: {e}")
+        print(f"Delete channel message error: {e}", flush=True)
         return False
 
 
@@ -878,7 +969,7 @@ def auto_close_worker():
                             bypass_cooldown=True
                         )
         except Exception as e:
-            print(f"Auto-close worker error: {e}")
+            print(f"Auto-close worker error: {e}", flush=True)
 
 
 # ==========================================
@@ -1008,7 +1099,9 @@ def file_too_large(_e):
 
 @app.route('/')
 def index():
-    return send_from_directory(WEB_DIR, 'index.html')
+    resp = send_from_directory(WEB_DIR, 'index.html')
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    return resp
 
 
 @app.route('/media/<path:filename>')
@@ -1676,10 +1769,8 @@ def api_combo_punish(tg_user, log_id: int):
         staff_prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
         staff_name = staff_prof['display_name']
 
-        # 1. Attempt to delete live channel message
         deleted_ok = delete_telegram_channel_message(channel_type, log_row['channel_id'], int(log_row['message_id']))
 
-        # 2. Apply 1-week (10080 minutes) timeout
         minutes = 10080
         reason = (
             "Posted ad in Confession channel"
@@ -1692,10 +1783,8 @@ def api_combo_punish(tg_user, log_id: int):
         timeouts[target_uid] = {'expiry': expiry, 'reason': reason}
         save_timeouts(timeouts)
 
-        # 3. Clear user's pending queues in both bots
         cleared_count = clear_user_pending_queues(target_uid)
 
-        # 4. Stamp log record to prevent double-punishment
         action_label = "Deleted + 1-Week Timeout" if deleted_ok else "1-Week Timeout (Post already deleted)"
         conn.execute(
             "UPDATE post_logs SET actioned_by = ?, actioned_by_name = ?, action_taken = ?, actioned_at = ? WHERE id = ?",
@@ -1758,25 +1847,31 @@ def api_list_timeouts(tg_user):
     owner_view = is_owner_role(role)
     timeouts = load_timeouts()
     now = time.time()
-    fetch_budget = [12]
 
     with get_db() as conn:
         dir_map = get_directory_map(conn) if owner_view else {}
 
-        items = []
-        for uid, data in sorted(timeouts.items(), key=lambda x: float(x[1]['expiry'])):
-            rem = float(data['expiry']) - now
-            if rem <= 0:
-                continue
-            info = resolve_user_identity(conn, uid, dir_map, fetch_budget) if owner_view else {}
-            items.append({
-                'user_id': uid,
-                'user_name': (info.get('user_name') or '') if owner_view else None,
-                'username': (info.get('username') or '') if owner_view else None,
-                'expiry': float(data['expiry']),
-                'remaining_str': format_duration(rem),
-                'reason': str(data['reason'])
-            })
+    missing_uids: List[int] = []
+    items = []
+    for uid, data in sorted(timeouts.items(), key=lambda x: float(x[1]['expiry'])):
+        rem = float(data['expiry']) - now
+        if rem <= 0:
+            continue
+        info = dir_map.get(uid, {}) if owner_view else {}
+        if owner_view and not (info.get('user_name') or info.get('username')):
+            missing_uids.append(uid)
+        items.append({
+            'user_id': uid,
+            'user_name': (info.get('user_name') or '') if owner_view else None,
+            'username': (info.get('username') or '') if owner_view else None,
+            'expiry': float(data['expiry']),
+            'remaining_str': format_duration(rem),
+            'reason': str(data['reason'])
+        })
+
+    if owner_view and missing_uids:
+        queue_identity_lookups(missing_uids)
+
     return jsonify({'timeouts': items})
 
 
@@ -1805,6 +1900,7 @@ def api_add_timeout(tg_user):
     timeouts[target_uid] = {'expiry': expiry, 'reason': reason}
     save_timeouts(timeouts)
     cleared = clear_user_pending_queues(target_uid)
+    queue_identity_lookups([target_uid])
 
     duration_str = format_duration(minutes * 60)
     record_staff_action(
@@ -1869,20 +1965,26 @@ def api_list_bans(tg_user):
 
     owner_view = is_owner_role(role)
     banned = load_banned_users()
-    fetch_budget = [12]
 
     with get_db() as conn:
         dir_map = get_directory_map(conn) if owner_view else {}
 
-        items = []
-        for uid, reason in sorted(banned.items()):
-            info = resolve_user_identity(conn, uid, dir_map, fetch_budget) if owner_view else {}
-            items.append({
-                'user_id': uid,
-                'user_name': (info.get('user_name') or '') if owner_view else None,
-                'username': (info.get('username') or '') if owner_view else None,
-                'reason': reason
-            })
+    missing_uids: List[int] = []
+    items = []
+    for uid, reason in sorted(banned.items()):
+        info = dir_map.get(uid, {}) if owner_view else {}
+        if owner_view and not (info.get('user_name') or info.get('username')):
+            missing_uids.append(uid)
+        items.append({
+            'user_id': uid,
+            'user_name': (info.get('user_name') or '') if owner_view else None,
+            'username': (info.get('username') or '') if owner_view else None,
+            'reason': reason
+        })
+
+    if owner_view and missing_uids:
+        queue_identity_lookups(missing_uids)
+
     return jsonify({'bans': items})
 
 
@@ -1906,6 +2008,7 @@ def api_ban_user(tg_user):
     banned[target_uid] = reason
     save_banned_users(banned)
     cleared = clear_user_pending_queues(target_uid)
+    queue_identity_lookups([target_uid])
 
     record_staff_action(
         tg_user,
@@ -2022,7 +2125,7 @@ def api_list_subscribers(tg_user):
 
     now = time.time()
     subs_by_uid: Dict[int, Dict[str, Any]] = {}
-    fetch_budget = [12]
+    missing_uids: List[int] = []
 
     with get_db() as conn:
         dir_map = get_directory_map(conn)
@@ -2034,15 +2137,11 @@ def api_list_subscribers(tg_user):
             if t_code == 'partner':
                 t_code = 'p'
             t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
-            d_info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
+            d_info = dir_map.get(uid, {})
             u_name = row['user_name'] or d_info.get('user_name') or ''
             u_handle = row['username'] or d_info.get('username') or ''
-            if (u_name and not row['user_name']) or (u_handle and not row['username']):
-                conn.execute(
-                    "UPDATE subscriptions SET user_name = ?, username = ? WHERE user_id = ?",
-                    (u_name, u_handle, uid)
-                )
-                conn.commit()
+            if not (u_name or u_handle):
+                missing_uids.append(uid)
             rem_sec = max(0.0, float(row['expiry']) - now)
             subs_by_uid[uid] = {
                 'user_id': uid,
@@ -2065,46 +2164,56 @@ def api_list_subscribers(tg_user):
             try:
                 with open(sub_txt_path, 'r', encoding='utf-8') as f:
                     for line in f:
-                        raw = line.strip()
-                        if not raw or ',' not in raw:
-                            continue
-                        parts = raw.split(',')
-                        if len(parts) < 3 or not parts[0].isdigit():
-                            continue
-                        uid = int(parts[0])
-                        exp = float(parts[2])
-                        if exp <= now:
-                            continue
-                        t_code = parts[1].strip().lower()
-                        if t_code == 'tier1':
-                            t_code = 's'
-                        elif t_code == 'tier2':
-                            t_code = 'a'
-                        elif t_code == 'club':
-                            t_code = 'c+'
-                        elif t_code == 'partner':
-                            t_code = 'p'
+                        try:
+                            raw = line.strip()
+                            if not raw or ',' not in raw:
+                                continue
+                            parts = raw.split(',')
+                            if len(parts) < 3 or not parts[0].strip().isdigit():
+                                continue
+                            uid = int(parts[0].strip())
+                            exp = float(parts[2].strip())
+                            if exp <= now:
+                                continue
+                            t_code = parts[1].strip().lower()
+                            if t_code == 'tier1':
+                                t_code = 's'
+                            elif t_code == 'tier2':
+                                t_code = 'a'
+                            elif t_code == 'club':
+                                t_code = 'c+'
+                            elif t_code == 'partner':
+                                t_code = 'p'
 
-                        if uid not in subs_by_uid or exp > subs_by_uid[uid]['expiry']:
-                            t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
-                            d_info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
-                            rem_sec = max(0.0, exp - now)
-                            subs_by_uid[uid] = {
-                                'user_id': uid,
-                                'user_name': d_info.get('user_name') or '',
-                                'username': d_info.get('username') or '',
-                                'tier': t_code,
-                                'tier_name': t_meta['name'],
-                                'tier_code': t_meta['code'],
-                                'method': 'Partner' if t_code == 'p' else 'Legacy',
-                                'duration_days': None,
-                                'started_at': None,
-                                'expiry': exp,
-                                'remaining_seconds': rem_sec,
-                                'remaining_str': format_duration(rem_sec)
-                            }
-            except Exception:
-                pass
+                            if uid not in subs_by_uid or exp > subs_by_uid[uid]['expiry']:
+                                t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
+                                d_info = dir_map.get(uid, {})
+                                u_name = d_info.get('user_name') or ''
+                                u_handle = d_info.get('username') or ''
+                                if not (u_name or u_handle):
+                                    missing_uids.append(uid)
+                                rem_sec = max(0.0, exp - now)
+                                subs_by_uid[uid] = {
+                                    'user_id': uid,
+                                    'user_name': u_name,
+                                    'username': u_handle,
+                                    'tier': t_code,
+                                    'tier_name': t_meta['name'],
+                                    'tier_code': t_meta['code'],
+                                    'method': 'Partner' if t_code == 'p' else 'Legacy',
+                                    'duration_days': None,
+                                    'started_at': None,
+                                    'expiry': exp,
+                                    'remaining_seconds': rem_sec,
+                                    'remaining_str': format_duration(rem_sec)
+                                }
+                        except Exception:
+                            continue
+            except Exception as e:
+                print(f"api_list_subscribers txt error: {e}", flush=True)
+
+    if missing_uids:
+        queue_identity_lookups(missing_uids)
 
     ordered = sorted(subs_by_uid.values(), key=lambda x: x['expiry'])
     return jsonify({'subscribers': ordered})
@@ -2139,7 +2248,7 @@ def api_grant_subscriber(tg_user):
     sync_active_subscriptions_txt(target_uid, tier_code, expiry)
     with get_db() as conn:
         dir_map = get_directory_map(conn)
-        info = resolve_user_identity(conn, target_uid, dir_map, [1])
+        info = dir_map.get(target_uid, {})
         u_name = info.get('user_name') or ''
         u_handle = info.get('username') or ''
         conn.execute(
@@ -2153,6 +2262,9 @@ def api_grant_subscriber(tg_user):
             (target_uid, u_name, u_handle, tier_code, method, days, now, expiry)
         )
         conn.commit()
+
+    if not (u_name or u_handle):
+        queue_identity_lookups([target_uid])
 
     record_staff_action(
         tg_user,
@@ -2199,7 +2311,7 @@ def api_extend_subscriber(tg_user, target_id: int):
     with get_db() as conn:
         row = conn.execute("SELECT * FROM subscriptions WHERE user_id = ?", (target_id,)).fetchone()
         dir_map = get_directory_map(conn)
-        info = resolve_user_identity(conn, target_id, dir_map, [1])
+        info = dir_map.get(target_id, {})
         u_name = (row['user_name'] if row and row['user_name'] else (info.get('user_name') or ''))
         u_handle = (row['username'] if row and row['username'] else (info.get('username') or ''))
 
@@ -2220,14 +2332,17 @@ def api_extend_subscriber(tg_user, target_id: int):
             if os.path.exists(sub_txt_path):
                 with open(sub_txt_path, 'r', encoding='utf-8') as f:
                     for line in f:
-                        parts = line.strip().split(',')
-                        if len(parts) >= 3 and parts[0].isdigit() and int(parts[0]) == target_id and float(parts[2]) > now:
-                            tier_code = parts[1].lower()
-                            if tier_code == 'partner':
-                                tier_code = 'p'
-                            cur_expiry = float(parts[2])
-                            cur_duration = max(1, int((cur_expiry - now) // 86400))
-                            method = 'Partner' if tier_code == 'p' else 'Legacy'
+                        try:
+                            parts = line.strip().split(',')
+                            if len(parts) >= 3 and parts[0].strip().isdigit() and int(parts[0].strip()) == target_id and float(parts[2].strip()) > now:
+                                tier_code = parts[1].strip().lower()
+                                if tier_code == 'partner':
+                                    tier_code = 'p'
+                                cur_expiry = float(parts[2].strip())
+                                cur_duration = max(1, int((cur_expiry - now) // 86400))
+                                method = 'Partner' if tier_code == 'p' else 'Legacy'
+                        except Exception:
+                            continue
 
         if not tier_code:
             return jsonify({'error': 'No active subscription found for this user.'}), 404
@@ -2310,18 +2425,24 @@ def api_list_watchlist(tg_user):
         return jsonify({'error': 'Owner only.'}), 403
 
     watched = sorted(load_id_file('watched_users.txt'))
-    fetch_budget = [12]
     with get_db() as conn:
         dir_map = get_directory_map(conn)
 
-        items = []
-        for uid in watched:
-            info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
-            items.append({
-                'user_id': uid,
-                'user_name': info.get('user_name') or '',
-                'username': info.get('username') or ''
-            })
+    missing_uids: List[int] = []
+    items = []
+    for uid in watched:
+        info = dir_map.get(uid, {})
+        if not (info.get('user_name') or info.get('username')):
+            missing_uids.append(uid)
+        items.append({
+            'user_id': uid,
+            'user_name': info.get('user_name') or '',
+            'username': info.get('username') or ''
+        })
+
+    if missing_uids:
+        queue_identity_lookups(missing_uids)
+
     return jsonify({'watchlist': items})
 
 
@@ -2333,6 +2454,7 @@ def api_watch_user(tg_user, target_id: int):
     watched = load_id_file('watched_users.txt')
     watched.add(target_id)
     save_id_file('watched_users.txt', watched)
+    queue_identity_lookups([target_id])
     return jsonify({'ok': True, 'user_id': target_id, 'is_watched': True})
 
 
@@ -2358,13 +2480,16 @@ def api_list_staff(tg_user):
         return jsonify({'error': 'Owner only.'}), 403
 
     staff_list: List[Dict[str, Any]] = []
-    fetch_budget = [12]
+    missing_uids: List[int] = []
+
     with get_db() as conn:
         dir_map = get_directory_map(conn)
 
         # Owner first
         owner_prof = get_staff_profile(conn, OWNER_ID, 'owner')
-        owner_info = resolve_user_identity(conn, OWNER_ID, dir_map, fetch_budget)
+        owner_info = dir_map.get(OWNER_ID, {})
+        if not (owner_info.get('user_name') or owner_info.get('username')):
+            missing_uids.append(OWNER_ID)
         owner_open = conn.execute(
             "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
             (OWNER_ID,)
@@ -2382,7 +2507,9 @@ def api_list_staff(tg_user):
         # Admins
         for uid in sorted(get_admins_only()):
             prof = get_staff_profile(conn, uid, 'admin')
-            info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
+            info = dir_map.get(uid, {})
+            if not (info.get('user_name') or info.get('username')):
+                missing_uids.append(uid)
             open_cnt = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
                 (uid,)
@@ -2400,7 +2527,9 @@ def api_list_staff(tg_user):
         # Moderators
         for uid in sorted(get_moderators_only()):
             prof = get_staff_profile(conn, uid, 'moderator')
-            info = resolve_user_identity(conn, uid, dir_map, fetch_budget)
+            info = dir_map.get(uid, {})
+            if not (info.get('user_name') or info.get('username')):
+                missing_uids.append(uid)
             open_cnt = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
                 (uid,)
@@ -2414,6 +2543,9 @@ def api_list_staff(tg_user):
                 'is_available': bool(prof['is_available']),
                 'open_tickets': open_cnt
             })
+
+    if missing_uids:
+        queue_identity_lookups(missing_uids)
 
     return jsonify({'staff': staff_list})
 
@@ -2477,7 +2609,7 @@ def api_list_staff_actions(tg_user):
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(limit * 2 if search else limit)
 
-    fetch_budget = [10]
+    missing_uids: List[int] = []
     with get_db() as conn:
         dir_map = get_directory_map(conn)
         rows = conn.execute(sql, params).fetchall()
@@ -2487,17 +2619,21 @@ def api_list_staff_actions(tg_user):
             a_id = int(r['actor_id'])
             a_role = r['actor_role'] or get_user_role(a_id)
             a_prof = get_staff_profile(conn, a_id, a_role)
-            a_info = resolve_user_identity(conn, a_id, dir_map, fetch_budget) if a_id > 0 else {'user_name': '', 'username': ''}
+            a_info = dir_map.get(a_id, {}) if a_id > 0 else {}
             actor_real_name = r['actor_name'] or a_info.get('user_name') or ''
             actor_username = r['actor_username'] or a_info.get('username') or ''
+            if a_id > 0 and not (actor_real_name or actor_username):
+                missing_uids.append(a_id)
 
             t_id = int(r['target_id']) if r['target_id'] is not None else None
             target_name = ''
             target_username = ''
             if t_id is not None:
-                t_info = resolve_user_identity(conn, t_id, dir_map, fetch_budget)
+                t_info = dir_map.get(t_id, {})
                 target_name = r['target_name'] or t_info.get('user_name') or ''
                 target_username = r['target_username'] or t_info.get('username') or ''
+                if not (target_name or target_username):
+                    missing_uids.append(t_id)
 
             entry = {
                 'id': r['id'],
@@ -2531,11 +2667,16 @@ def api_list_staff_actions(tg_user):
             if len(actions) >= limit:
                 break
 
+    if missing_uids:
+        queue_identity_lookups(missing_uids)
+
     return jsonify({'actions': actions})
 
 
 if __name__ == '__main__':
     init_db()
     threading.Thread(target=auto_close_worker, daemon=True).start()
-    print(f"--- Dashboard & Ticket Mini App Backend listening on 0.0.0.0:{TICKET_APP_PORT} ---")
+    threading.Thread(target=identity_resolver_worker, daemon=True).start()
+    preload_existing_identities()
+    print(f"--- Dashboard & Ticket Mini App Backend listening on 0.0.0.0:{TICKET_APP_PORT} ---", flush=True)
     serve(app, host='0.0.0.0', port=TICKET_APP_PORT, threads=8)
