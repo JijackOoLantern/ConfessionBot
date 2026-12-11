@@ -87,6 +87,10 @@
     .card.watched-card {
       border-color: var(--amber-border);
     }
+    .card.alert-card {
+      border-color: var(--danger-border);
+      background: linear-gradient(180deg, var(--danger-bg), var(--secondary-bg) 60%);
+    }
     .ticket-card { cursor: pointer; transition: opacity 0.15s; }
     .ticket-card:active { opacity: 0.75; }
 
@@ -116,6 +120,34 @@
       background: var(--bg); border: 1px solid var(--border);
       font-size: 12px; color: var(--hint);
     }
+
+    .forcepost-bar {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      background: var(--secondary-bg); border: 1px solid var(--border);
+      border-radius: 10px; padding: 8px 10px; margin-bottom: 10px;
+    }
+
+    /* Overview KPI grids */
+    .kpi-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+    .kpi-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 8px; }
+    .kpi-box {
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 8px; text-align: center;
+    }
+    .kpi-box.danger-box { border-color: var(--danger-border); background: var(--danger-bg); }
+    .kpi-box.warn-box { border-color: var(--amber-border); background: var(--amber-bg); }
+    .kpi-val { font-size: 19px; font-weight: 800; color: var(--text); line-height: 1.2; }
+    .kpi-box.danger-box .kpi-val { color: #f87171; }
+    .kpi-box.warn-box .kpi-val { color: #fbbf24; }
+    .kpi-lbl { font-size: 11px; color: var(--hint); margin-top: 3px; font-weight: 600; }
+
+    .tier-list { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; margin-top: 8px; }
+    .tier-item {
+      display: flex; justify-content: space-between; align-items: center;
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 9px; font-size: 12.5px;
+    }
+    .tier-item b { font-size: 14px; color: var(--text); }
 
     .badge {
       font-size: 10.5px; font-weight: 700; padding: 2.5px 8px; border-radius: 999px;
@@ -308,8 +340,17 @@
 
       <div id="tabsBar" class="tabs"></div>
 
+      <!-- TAB 0: OVERVIEW (OWNER ONLY) -->
+      <div id="viewOverview" class="content hidden">
+        <div class="section-heading">
+          <span id="overviewDateLabel">📊 Dashboard Overview</span>
+          <button class="btn secondary sm" onclick="loadOverview()">🔄 Refresh</button>
+        </div>
+        <div id="overviewContainer"></div>
+      </div>
+
       <!-- TAB 1: TICKETS -->
-      <div id="viewTickets" class="content">
+      <div id="viewTickets" class="content hidden">
         <div id="ticketControls" class="hidden" style="margin-bottom:10px;">
           <input type="text" id="ticketSearchInput" placeholder="Search #ID, subject, user, staff..." oninput="debouncedLoadTickets()" style="margin-bottom:8px;" />
           <div class="filter-bar" id="ticketFilterChips">
@@ -348,6 +389,14 @@
 
       <!-- TAB 3: SEPARATE POST LOGS (STAFF) -->
       <div id="viewLogs" class="content hidden">
+        <!-- Admin & Owner Quick Force Post Bar -->
+        <div id="forcePostBar" class="forcepost-bar hidden">
+          <div class="ticket-meta">
+            <b>Main Queue:</b> <span id="logQueueCountBadge">0 pending</span>
+          </div>
+          <button class="btn warn sm" onclick="triggerForcePost()">🚀 Force Post</button>
+        </div>
+
         <div class="row-between" style="margin-bottom:8px;">
           <div class="subtabs" style="margin-bottom:0;">
             <button class="chip active" id="logTabMain" onclick="switchLogChannel('main')">✏️ Main Channel</button>
@@ -355,6 +404,15 @@
           </div>
           <button class="btn secondary sm" onclick="loadLogs()">🔄 Refresh</button>
         </div>
+
+        <div class="row-between" style="margin-bottom:8px;">
+          <div class="subtabs" style="margin-bottom:0;">
+            <button class="chip active" id="logHours24" onclick="switchLogHours(24)">🕒 Last 24 Hours</button>
+            <button class="chip" id="logHoursAll" onclick="switchLogHours(0)">🗂️ All Time</button>
+          </div>
+          <span id="logCountLabel" class="ticket-meta"></span>
+        </div>
+
         <input type="text" id="logSearchInput" placeholder="Search User ID, message ID, or text..." oninput="debouncedLoadLogs()" style="margin-bottom:10px;" />
         <div id="logsContainer"></div>
       </div>
@@ -590,6 +648,8 @@
     let CURRENT_TAB = 'tickets';
     let TICKET_FILTER = 'all';
     let LOG_CHANNEL = 'main';
+    let LOG_HOURS = 24;
+    let LAST_MAIN_QUEUE_COUNT = 0;
     let MOD_SUBTAB = 'timeouts';
     let TEAM_SUBTAB = 'profiles';
     let ACTION_CATEGORY = 'all';
@@ -739,6 +799,9 @@
           renderDutyBtn();
           document.getElementById('ticketControls').classList.remove('hidden');
         }
+        if (PERMS.force_post) {
+          document.getElementById('forcePostBar').classList.remove('hidden');
+        }
         if (PERMS.view_log_identities) {
           document.getElementById('logSearchInput').placeholder = 'Search User ID, name, @username, msg ID, or text...';
         }
@@ -790,13 +853,14 @@
       let tabs = [];
       if (ME.role === 'owner') {
         tabs = [
+          { id: 'overview', label: '📊 Overview' },
           { id: 'logs', label: '📋 Logs' },
           { id: 'tickets', label: '🎫 Tickets' },
           { id: 'subs', label: '💎 Subs' },
           { id: 'mod', label: '🛡️ Mod' },
           { id: 'team', label: '👥 Team' }
         ];
-        CURRENT_TAB = 'logs';
+        CURRENT_TAB = 'overview';
       } else if (ME.role === 'admin') {
         tabs = [
           { id: 'logs', label: '📋 Logs' },
@@ -844,6 +908,7 @@
       });
 
       const views = {
+        overview: 'viewOverview',
         tickets: 'viewTickets',
         new: 'viewNewTicket',
         logs: 'viewLogs',
@@ -855,7 +920,8 @@
         document.getElementById(id).classList.toggle('hidden', k !== tabId);
       });
 
-      if (tabId === 'tickets') loadTickets();
+      if (tabId === 'overview') loadOverview();
+      else if (tabId === 'tickets') loadTickets();
       else if (tabId === 'logs') loadLogs();
       else if (tabId === 'mod') switchModSubtab(MOD_SUBTAB);
       else if (tabId === 'subs') loadSubscribers();
@@ -879,13 +945,210 @@
     }
 
     // ==========================================
-    // SEPARATE LOGS TAB (MAIN & MARKETPLACE)
+    // OWNER-ONLY: OVERVIEW TAB
+    // ==========================================
+
+    async function loadOverview() {
+      const box = document.getElementById('overviewContainer');
+      box.innerHTML = '<div class="empty-state">Loading overview stats...</div>';
+      try {
+        const d = await apiFetch('/api/owner/overview');
+        document.getElementById('overviewDateLabel').textContent = `📊 Overview • ${d.date_label || ''}`;
+        LAST_MAIN_QUEUE_COUNT = (d.queues && d.queues.main_count) || 0;
+
+        const p = d.posts || {};
+        const t = d.tickets || {};
+        const q = d.queues || {};
+        const s = d.subscribers || {};
+        const m = d.moderation || {};
+
+        const modeBadge = q.bot_active
+          ? '<span class="badge assigned">🟢 Active Mode</span>'
+          : '<span class="badge watched">🌙 Sleep / Queue Mode</span>';
+
+        const mainTierPills = (q.main_by_tier || []).length
+          ? `<div class="row-wrap" style="margin-top:8px;">${q.main_by_tier.map(x => `<span class="badge open">${escapeHtml(x.name)}: ${x.count}</span>`).join('')}</div>`
+          : '<div class="ticket-meta" style="margin-top:6px;">Main Channel queue is clear.</div>';
+
+        const subTierHtml = (s.by_tier || []).map(x => {
+          const icon = x.tier === 'p' ? '🤝' : (x.tier === 's' ? '👑' : (x.tier === 'a' ? '🥇' : (x.tier === 'b+' ? '👔' : (x.tier === 'c+' ? '🏫' : '🛍️'))));
+          return `<div class="tier-item"><span>${icon} ${escapeHtml(x.name)} (${escapeHtml(x.code)})</span><b>${x.count}</b></div>`;
+        }).join('');
+
+        const methods = s.by_method || {};
+        const methodPills = `
+          <div class="row-wrap" style="margin-top:8px;">
+            <span class="badge stars">Stars: ${methods.Stars || 0}</span>
+            <span class="badge gift">Gift: ${methods.Gift || 0}</span>
+            <span class="badge partner">Partner: ${methods.Partner || 0}</span>
+            <span class="badge legacy">Legacy: ${methods.Legacy || 0}</span>
+          </div>
+        `;
+
+        const overdueClass = (t.overdue_4h || 0) > 0 ? 'kpi-box danger-box' : 'kpi-box';
+
+        box.innerHTML = `
+          <!-- DAILY POST COUNTS -->
+          <div class="card">
+            <div class="row-between">
+              <div class="section-heading" style="margin:0;">📝 Daily Post Counts</div>
+              <button class="btn secondary sm" onclick="switchTab('logs')">View Logs →</button>
+            </div>
+            <div class="kpi-grid-3">
+              <div class="kpi-box">
+                <div class="kpi-val">${p.main_today || 0}</div>
+                <div class="kpi-lbl">Main Today</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-val">${p.market_today || 0}</div>
+                <div class="kpi-lbl">Market Today</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-val">${p.total_today || 0}</div>
+                <div class="kpi-lbl">Total Today</div>
+              </div>
+            </div>
+            <div class="ticket-meta" style="margin-top:8px;">
+              Last 24h: <b>${p.total_24h || 0}</b> posts (Main: ${p.main_24h || 0} • Market: ${p.market_24h || 0})
+            </div>
+          </div>
+
+          <!-- OPEN TICKETS & 4H OVERDUE -->
+          <div class="card ${(t.overdue_4h || 0) > 0 ? 'alert-card' : ''}">
+            <div class="row-between">
+              <div class="section-heading" style="margin:0;">🎫 Support Tickets</div>
+              <button class="btn secondary sm" onclick="switchTab('tickets')">Open Desk →</button>
+            </div>
+            <div class="kpi-grid-3">
+              <div class="kpi-box">
+                <div class="kpi-val">${t.total_open || 0}</div>
+                <div class="kpi-lbl">Open Total</div>
+              </div>
+              <div class="${overdueClass}">
+                <div class="kpi-val">${t.overdue_4h || 0}</div>
+                <div class="kpi-lbl">⏰ 4h+ Overdue</div>
+              </div>
+              <div class="kpi-box ${(t.escalated || 0) > 0 ? 'warn-box' : ''}">
+                <div class="kpi-val">${t.escalated || 0}</div>
+                <div class="kpi-lbl">Escalated</div>
+              </div>
+            </div>
+            <div class="ticket-meta" style="margin-top:8px;">
+              Unassigned: <b>${t.unassigned || 0}</b> • Assigned: <b>${t.assigned || 0}</b> • Closed Today: <b>${t.closed_today || 0}</b>
+            </div>
+          </div>
+
+          <!-- BOT QUEUE COUNTS & FORCE POST -->
+          <div class="card">
+            <div class="row-between">
+              <div class="section-heading" style="margin:0;">⏳ Bot Queues</div>
+              ${modeBadge}
+            </div>
+            <div class="kpi-grid-2">
+              <div class="kpi-box">
+                <div class="kpi-val">${q.main_count || 0}</div>
+                <div class="kpi-lbl">Main Queue</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-val">${q.market_count || 0}</div>
+                <div class="kpi-lbl">Market Queue</div>
+              </div>
+            </div>
+            ${mainTierPills}
+            <div class="row-between" style="margin-top:10px;">
+              <span class="ticket-meta">Active Hours: ${escapeHtml(q.active_hours || '—')}</span>
+              <button class="btn warn sm" onclick="triggerForcePost(${q.main_count || 0})" ${(q.main_count || 0) === 0 ? 'disabled' : ''}>🚀 Force Post Main</button>
+            </div>
+          </div>
+
+          <!-- ACTIVE SUBSCRIBERS BY TIER -->
+          <div class="card">
+            <div class="row-between">
+              <div class="section-heading" style="margin:0;">💎 Active Subscribers (${s.total || 0})</div>
+              <button class="btn secondary sm" onclick="switchTab('subs')">Manage →</button>
+            </div>
+            <div class="tier-list">${subTierHtml}</div>
+            ${methodPills}
+          </div>
+
+          <!-- MODERATION & TEAM SUMMARY -->
+          <div class="card">
+            <div class="section-heading" style="margin:0;">🛡️ Moderation & Team</div>
+            <div class="kpi-grid-2">
+              <div class="kpi-box">
+                <div class="kpi-val">${m.active_timeouts || 0}</div>
+                <div class="kpi-lbl">Active Timeouts</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-val">${m.banned_users || 0}</div>
+                <div class="kpi-lbl">Banned Users</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-val">${m.admins || 0}</div>
+                <div class="kpi-lbl">Admins</div>
+              </div>
+              <div class="kpi-box">
+                <div class="kpi-val">${m.moderators || 0}</div>
+                <div class="kpi-lbl">Moderators</div>
+              </div>
+            </div>
+          </div>
+        `;
+      } catch (e) {
+        box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    async function triggerForcePost(knownQueueCount) {
+      const qCount = (typeof knownQueueCount === 'number') ? knownQueueCount : LAST_MAIN_QUEUE_COUNT;
+      if (qCount <= 0) {
+        showToast('Main Channel queue is currently empty.');
+        return;
+      }
+      const val = await openModal({
+        title: '🚀 Force Post Main Queue',
+        desc: `There are currently ${qCount} post(s) waiting in the Main Channel queue. How many should be published right now?`,
+        showInput: true,
+        inputType: 'number',
+        inputValue: String(Math.min(qCount, 5)),
+        inputPlaceholder: 'Number of posts',
+        confirmText: 'Force Post',
+        confirmClass: 'warn'
+      });
+      if (!val) return;
+      const count = parseInt(val, 10);
+      if (!count || count <= 0) return showToast('Enter a valid number greater than 0.');
+
+      try {
+        const data = await apiFetch('/api/mod/force_post', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count })
+        });
+        LAST_MAIN_QUEUE_COUNT = data.remaining_count || 0;
+        showToast(`🚀 Force posting ${data.forced_count} item(s)! (${data.remaining_count} left in queue)`);
+        if (CURRENT_TAB === 'overview') loadOverview();
+        else if (CURRENT_TAB === 'logs') setTimeout(loadLogs, 1500);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    // ==========================================
+    // SEPARATE LOGS TAB (MAIN & MARKETPLACE, LAST 24H DEFAULT)
     // ==========================================
 
     function switchLogChannel(ch) {
       LOG_CHANNEL = ch;
       document.getElementById('logTabMain').classList.toggle('active', ch === 'main');
       document.getElementById('logTabMarket').classList.toggle('active', ch === 'market');
+      loadLogs();
+    }
+
+    function switchLogHours(hrs) {
+      LOG_HOURS = hrs;
+      document.getElementById('logHours24').classList.toggle('active', hrs === 24);
+      document.getElementById('logHoursAll').classList.toggle('active', hrs === 0);
       loadLogs();
     }
 
@@ -899,10 +1162,21 @@
       box.innerHTML = '<div class="empty-state">Loading logs...</div>';
       try {
         const q = encodeURIComponent(document.getElementById('logSearchInput').value.trim());
-        const data = await apiFetch(`/api/logs?channel=${LOG_CHANNEL}&q=${q}`);
+        const data = await apiFetch(`/api/logs?channel=${LOG_CHANNEL}&hours=${LOG_HOURS}&q=${q}`);
         const logs = data.logs || [];
+
+        if (PERMS.force_post && data.main_queue_count !== null && data.main_queue_count !== undefined) {
+          LAST_MAIN_QUEUE_COUNT = data.main_queue_count;
+          document.getElementById('logQueueCountBadge').textContent = `${data.main_queue_count} pending`;
+        }
+
+        const winLabel = LOG_HOURS === 24 ? 'Last 24h' : 'All Time';
+        document.getElementById('logCountLabel').textContent = `${logs.length} post${logs.length === 1 ? '' : 's'} (${winLabel})`;
+
         if (!logs.length) {
-          box.innerHTML = `<div class="empty-state">No ${LOG_CHANNEL === 'main' ? 'Main Channel' : 'Marketplace'} posts logged yet.</div>`;
+          const chName = LOG_CHANNEL === 'main' ? 'Main Channel' : 'Marketplace';
+          const rangeText = LOG_HOURS === 24 ? 'in the last 24 hours' : 'yet';
+          box.innerHTML = `<div class="empty-state">No ${chName} posts logged ${rangeText}.</div>`;
           return;
         }
 
