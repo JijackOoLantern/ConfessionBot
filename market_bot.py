@@ -25,7 +25,7 @@ from telegram.ext import (
     ConversationHandler, CallbackQueryHandler, ContextTypes, Application
 )
 from telegram.error import NetworkError
-from typing import Set, Dict, Any, Union
+from typing import Set, Dict, Any, Union, Optional
 import pytz
 
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
@@ -209,6 +209,24 @@ def init_shared_db():
                     started_at REAL NOT NULL,
                     expiry REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS staff_actions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor_id INTEGER NOT NULL,
+                    actor_name TEXT,
+                    actor_username TEXT,
+                    actor_role TEXT NOT NULL,
+                    action_category TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    target_id INTEGER,
+                    target_name TEXT,
+                    target_username TEXT,
+                    channel_type TEXT,
+                    duration TEXT,
+                    details TEXT,
+                    source TEXT NOT NULL DEFAULT 'dashboard',
+                    created_at REAL NOT NULL
+                );
             """)
             conn.commit()
     except Exception as e:
@@ -252,6 +270,57 @@ def record_post_log(channel_type: str, channel_id: str, message_id: int, job_inf
             conn.commit()
     except Exception as e:
         print(f"Post Log DB Error: {e}")
+
+def record_staff_action(
+    executor,
+    action_category: str,
+    action_type: str,
+    target_id: Optional[int] = None,
+    details: str = '',
+    duration: Optional[str] = None,
+    channel_type: Optional[str] = 'market',
+    source: str = 'market_bot'
+):
+    """Logs Owner/Admin/Moderator actions from Telegram into tickets.db for the Team -> Staff Actions page."""
+    try:
+        if not executor or not hasattr(executor, 'id'):
+            return
+        actor_id = int(executor.id)
+        actor_role = get_staff_role(actor_id)
+        if actor_role == 'user':
+            return
+
+        first = getattr(executor, 'first_name', '') or ''
+        last = getattr(executor, 'last_name', '') or ''
+        actor_name = f"{first} {last}".strip() or f"User {actor_id}"
+        actor_username = getattr(executor, 'username', None) or ''
+
+        target_name = ''
+        target_username = ''
+        with get_shared_db() as conn:
+            if target_id is not None:
+                row = conn.execute(
+                    "SELECT user_name, username FROM user_directory WHERE user_id = ?",
+                    (int(target_id),)
+                ).fetchone()
+                if row:
+                    target_name = row['user_name'] or ''
+                    target_username = row['username'] or ''
+            conn.execute(
+                "INSERT INTO staff_actions "
+                "(actor_id, actor_name, actor_username, actor_role, action_category, action_type, target_id, target_name, target_username, channel_type, duration, details, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    actor_id, actor_name, actor_username, actor_role,
+                    action_category, action_type,
+                    int(target_id) if target_id is not None else None,
+                    target_name, target_username,
+                    channel_type, duration, details, source, time.time()
+                )
+            )
+            conn.commit()
+    except Exception as e:
+        print(f"Record Staff Action Error (Market): {e}")
 
 def upsert_subscription_record(target_uid: int, tier_code: str, method: str, duration_days: int, started_at: float, expiry: float):
     try:
@@ -541,6 +610,12 @@ load_time_settings()
 def is_owner(uid: int) -> bool: return uid == OWNER_ID
 def is_owner_or_admin(uid: int) -> bool: return uid == OWNER_ID or uid in load_admins()
 def is_owner_or_mod(uid: int) -> bool: return is_owner_or_admin(uid) or uid in load_moderators()
+
+def get_staff_role(uid: int) -> str:
+    if uid == OWNER_ID: return 'owner'
+    if uid in load_admins(): return 'admin'
+    if uid in load_moderators(): return 'moderator'
+    return 'user'
 
 async def log_admin_action(context: ContextTypes.DEFAULT_TYPE, action_type: str, executor, target_id: int, reason: str, duration: str = None):
     executor_name = html.escape(str(getattr(executor, 'first_name', 'System')))
@@ -924,6 +999,17 @@ async def handle_delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
             safe_uid = html.escape(str(user_id))
             safe_content = html.escape(content)
 
+            if is_privileged:
+                preview_text = content[:240] + ("..." if len(content) > 240 else "")
+                record_staff_action(
+                    user,
+                    action_category='deletion',
+                    action_type='Delete Post',
+                    target_id=post_record['user_id'],
+                    channel_type='market',
+                    details=f"Deleted Msg #{msg_id} — {preview_text}"
+                )
+
             owner_log_txt = f"🗑 <b>DELETION LOG (Marketplace)</b>\n<b>By:</b> {safe_user} (<code>{safe_uid}</code>)\n<b>Username:</b> {display_username}\n<b>Msg ID:</b> <code>{msg_id}</code>\n<b>Original Content:</b>\n{safe_content}"
             await context.bot.send_message(chat_id=LOG_CHANNEL_ID, text=owner_log_txt, parse_mode='HTML')
 
@@ -940,6 +1026,7 @@ async def add_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
         with open("admins.txt", "w", encoding="utf-8") as f:
             for a in admins: f.write(f"{a}\n")
         await update.message.reply_text(f"🛡️ User <code>{target}</code> is now an Admin.", parse_mode='HTML')
+        record_staff_action(update.message.from_user, 'role', 'Add Admin', target_id=target, details='Promoted to admin')
         return True
     except: return False
 
@@ -952,6 +1039,7 @@ async def remove_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
         with open("admins.txt", "w", encoding="utf-8") as f:
             for a in admins: f.write(f"{a}\n")
         await update.message.reply_text(f"✅ User <code>{target}</code> is no longer an Admin.", parse_mode='HTML')
+        record_staff_action(update.message.from_user, 'role', 'Remove Admin', target_id=target, details='Demoted from admin')
         return True
     except: return False
 
@@ -965,6 +1053,7 @@ async def add_mod(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
             for m in mods: f.write(f"{m}\n")
         await update.message.reply_text(f"👮‍♂️ User <code>{target}</code> is now a Moderator.", parse_mode='HTML')
         await log_admin_action(context, "Add Moderator", update.message.from_user, target, "Promoted to moderator")
+        record_staff_action(update.message.from_user, 'role', 'Add Moderator', target_id=target, details='Promoted to moderator')
         return True
     except: return False
 
@@ -978,6 +1067,7 @@ async def remove_mod(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool
             for m in mods: f.write(f"{m}\n")
         await update.message.reply_text(f"✅ User <code>{target}</code> is no longer a Moderator.", parse_mode='HTML')
         await log_admin_action(context, "Remove Moderator", update.message.from_user, target, "Demoted from moderator")
+        record_staff_action(update.message.from_user, 'role', 'Remove Moderator', target_id=target, details='Demoted from moderator')
         return True
     except: return False
 
@@ -1076,6 +1166,7 @@ async def ban_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
 
         await update.message.reply_text(f"🚫 User <code>{target}</code> banned.\n<b>Reason:</b> {html.escape(reason)}\n🗑 <b>Cleared {cleared_count} pending ads.</b>", parse_mode='HTML')
         await log_admin_action(context, "Ban", user, target, f"{reason} (Cleared {cleared_count} ads)")
+        record_staff_action(user, 'ban', 'Ban', target_id=target, details=f"{reason} (Cleared {cleared_count} ads)")
         return True
     except: return False
 
@@ -1091,6 +1182,7 @@ async def unban_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool
                 for u, r in banned.items(): f.write(f"{u},{r}\n")
             await update.message.reply_text(f"✅ User <code>{target}</code> unbanned.", parse_mode='HTML')
             await log_admin_action(context, "Unban", user, target, "Ban lifted")
+            record_staff_action(user, 'ban', 'Unban', target_id=target, details='Ban lifted')
             return True
         else: return False
     except: return False
@@ -1131,6 +1223,7 @@ async def timeout_user(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bo
             )
         except: pass
         await log_admin_action(context, "Timeout", user, target_id, f"{reason} (Cleared {cleared_count} ads)", duration_str)
+        record_staff_action(user, 'timeout', 'Timeout', target_id=target_id, duration=duration_str, details=f"{reason} (Cleared {cleared_count} ads)")
         return True
     except: return False
 
@@ -1145,6 +1238,7 @@ async def remove_timeout(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             save_timeouts_to_disk(timeouts)
             await update.message.reply_text(f"✅ Timeout removed for <code>{target_id}</code>.", parse_mode='HTML')
             await log_admin_action(context, "Remove Timeout", user, target_id, "Timeout lifted early")
+            record_staff_action(user, 'timeout', 'Remove Timeout', target_id=target_id, details='Timeout lifted early')
             return True
         else: return False
     except: return False
@@ -1159,6 +1253,7 @@ async def add_banned_word(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         with open("banned_words.txt", "w", encoding="utf-8") as f:
             for w in words: f.write(f"{w}\n")
         await update.message.reply_text(f"🚫 Banned word added: <code>{html.escape(word)}</code>", parse_mode='HTML')
+        record_staff_action(update.message.from_user, 'word', 'Add Banned Word', details=f"Added banned word: {word}")
         return True
     except: return False
 
@@ -1172,6 +1267,7 @@ async def remove_banned_word(update: Update, context: ContextTypes.DEFAULT_TYPE)
         with open("banned_words.txt", "w", encoding="utf-8") as f:
             for w in words: f.write(f"{w}\n")
         await update.message.reply_text(f"✅ Banned word removed: <code>{html.escape(word)}</code>", parse_mode='HTML')
+        record_staff_action(update.message.from_user, 'word', 'Remove Banned Word', details=f"Removed banned word: {word}")
         return True
     except: return False
 
@@ -1193,6 +1289,7 @@ async def clear_all_queue(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_persistent_queue([])
     save_tier_times({})
     await update.message.reply_text("✅ Master Ad Queue has been cleared.")
+    record_staff_action(update.message.from_user, 'other', 'Clear All Queues', details='Cleared Master Ad Queue')
 
 async def gift_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     if not is_owner(update.message.from_user.id): return False
@@ -1212,6 +1309,7 @@ async def gift_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         tier_name = TIER_CONFIG[tier_code]['name']
         await update.message.reply_text(f"🎁 Successfully granted <b>{tier_name} ({TIER_CONFIG[tier_code]['code']})</b> ({days} days) to user <code>{target_uid}</code>!", parse_mode='HTML')
         await log_admin_action(context, "Grant Subscription", update.message.from_user, target_uid, f"Granted {tier_name} ({method})", f"{days} days")
+        record_staff_action(update.message.from_user, 'subscription', 'Grant Subscription', target_id=target_uid, duration=f"{days} days", details=f"Granted {tier_name} ({method})")
         try:
             if tier_code == 'p':
                 await context.bot.send_message(
@@ -1248,6 +1346,7 @@ async def revoke_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE
             delete_subscription_record(target_uid)
             await update.message.reply_text(f"✅ Subscription for user <code>{target_uid}</code> has been REVOKED.", parse_mode='HTML')
             await log_admin_action(context, "Revoke Subscription", update.message.from_user, target_uid, reason)
+            record_staff_action(update.message.from_user, 'subscription', 'Revoke Subscription', target_id=target_uid, details=reason)
             try: await context.bot.send_message(chat_id=target_uid, text=f"⚠️ <b>Subscription Revoked</b>\nYour subscription has been revoked by the Developer.\n<b>Reason:</b> {html.escape(reason)}", parse_mode='HTML')
             except: pass
             return True
@@ -1374,6 +1473,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         with open("moderators.txt", "w", encoding="utf-8") as f:
             for m in mods: f.write(f"{m}\n")
         await query.edit_message_text(f"✅ Approved User {target_uid} as Moderator.")
+        record_staff_action(query.from_user, 'role', 'Approve Moderator', target_id=target_uid, details='Approved moderator request')
         try: await context.bot.send_message(chat_id=target_uid, text="🎉 Congratulations! Your request to become a Moderator has been approved.")
         except: pass
         return
@@ -1382,6 +1482,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         if not is_owner_or_admin(user_id): return
         target_uid = int(query.data.split('_')[2])
         await query.edit_message_text(f"❌ Rejected User {target_uid} as Moderator.")
+        record_staff_action(query.from_user, 'role', 'Reject Moderator', target_id=target_uid, details='Declined moderator request')
         try: await context.bot.send_message(chat_id=target_uid, text="❌ Thank you for your interest, but your request to become a Moderator has been declined.")
         except: pass
         return
@@ -1463,6 +1564,7 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         save_persistent_queue([])
         save_tier_times({})
         await query.edit_message_text(text="✅ Master Ad Queue has been cleared.")
+        record_staff_action(query.from_user, 'other', 'Clear All Queues', details='Cleared Master Ad Queue via menu')
 
     elif query.data == 'menu_close':
         if user_id in action_states: del action_states[user_id]
