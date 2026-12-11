@@ -872,7 +872,8 @@ async def _schedule_post_direct(user, context: ContextTypes.DEFAULT_TYPE, submis
         await context.bot.send_message(user_id, "❌ Link sharing is currently disabled.")
         return
 
-    if check_for_banned_words(text_to_check) and not is_privileged:
+    # Only Owner bypasses banned words; Admins and Moderators are still checked
+    if check_for_banned_words(text_to_check) and not is_owner(user_id):
         await context.bot.send_message(user_id, "❌ Your message contains words that are not allowed.")
         return
 
