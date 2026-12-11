@@ -781,8 +781,8 @@ def get_main_menu(user_id: int):
         keyboard = [
             [InlineKeyboardButton("📈 Insights", callback_data='menu_insights'), InlineKeyboardButton("⏳ Manage Timeouts", callback_data='menu_manage_timeouts')],
             [InlineKeyboardButton("🤬 Banned Words", callback_data='menu_manage_words'), InlineKeyboardButton("🚫 Manage Bans", callback_data='menu_manage_bans')],
+            [InlineKeyboardButton("🚀 Force Post", callback_data='trig_forcepost'), InlineKeyboardButton("👤 My Status", callback_data='menu_my_status')],
             [InlineKeyboardButton("🛒 Subscriptions", url=SUB_BOT_URL), InlineKeyboardButton("📖 Read Guide", callback_data='menu_guide')],
-            [InlineKeyboardButton("👤 My Status", callback_data='menu_my_status')],
             [InlineKeyboardButton("🗑️ Clear My Queue", callback_data='menu_clear'), InlineKeyboardButton("🗑️ Clear All Queues", callback_data='menu_clear_global')],
             [InlineKeyboardButton("❌ Close Menu", callback_data='menu_close')]
         ]
@@ -888,7 +888,8 @@ async def _schedule_post_direct(user, context: ContextTypes.DEFAULT_TYPE, submis
         await context.bot.send_message(user_id, "❌ Link sharing is currently disabled.")
         return
 
-    if check_for_banned_words(text_to_check) and not is_privileged:
+    # Only Owner bypasses banned words; Admins and Moderators are still checked
+    if check_for_banned_words(text_to_check) and not is_owner(user_id):
         await context.bot.send_message(user_id, "❌ Your message contains words that are not allowed.")
         return
 
@@ -1386,7 +1387,7 @@ async def revoke_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE
     except: return False
 
 async def force_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    if not is_owner(update.message.from_user.id): return False
+    if not is_owner_or_admin(update.message.from_user.id): return False
     try:
         count_to_post = int(context.args[0])
         if count_to_post <= 0: raise ValueError
@@ -1408,9 +1409,12 @@ async def force_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool
             await asyncio.sleep(0.5)
 
         await update.message.reply_text(f"✅ Successfully force posted {len(to_post)} items!")
-        record_staff_action(update.message.from_user, 'other', 'Force Post', details=f"Force posted {len(to_post)} queued items")
+        await log_admin_action(context, "Force Post", update.message.from_user, 0, f"Force posted {len(to_post)} queued items ({len(remaining)} remaining)")
+        record_staff_action(update.message.from_user, 'other', 'Force Post', details=f"Force posted {len(to_post)} queued items ({len(remaining)} remaining)")
         return True
-    except: return False
+    except:
+        await update.message.reply_text("❌ Format: /forcepost <number>")
+        return False
 
 async def ticket_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.from_user: return
@@ -1431,6 +1435,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         help_text = (
             "🛠️ <b>Admin & Dev Commands:</b>\n"
             "/ticket - Open Dashboard & Ticket Mini App\n"
+            "/forcepost &lt;count&gt; - Force post queued items\n"
             "/ban &lt;id&gt; [reason] - Ban user\n"
             "/unban &lt;id&gt; - Unban user\n"
             "/timeout &lt;id&gt; &lt;mins&gt; [reason] - Timeout user\n"
@@ -1848,8 +1853,8 @@ async def menu_button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.edit_message_text(text=txt, parse_mode='HTML', reply_markup=markup)
 
     elif query.data.startswith('trig_'):
-        owner_only_actions = ['trig_addmod', 'trig_rmmod', 'trig_settime', 'trig_setautoreply', 'trig_gift', 'trig_revoke', 'trig_forcepost', 'trig_addadmin', 'trig_rmadmin', 'trig_watch', 'trig_unwatch']
-        admin_only_actions = ['trig_ban', 'trig_unban', 'trig_addword', 'trig_rmword']
+        owner_only_actions = ['trig_addmod', 'trig_rmmod', 'trig_settime', 'trig_setautoreply', 'trig_gift', 'trig_revoke', 'trig_addadmin', 'trig_rmadmin', 'trig_watch', 'trig_unwatch']
+        admin_only_actions = ['trig_ban', 'trig_unban', 'trig_addword', 'trig_rmword', 'trig_forcepost']
 
         if query.data in owner_only_actions and not is_owner(user_id):
             await query.edit_message_text("❌ Only the Owner/Developer can perform this action.")
