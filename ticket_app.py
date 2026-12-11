@@ -68,6 +68,7 @@ MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_OPEN_TICKETS_PER_USER = 2
 NOTIFY_COOLDOWN_SECONDS = 15
 AUTO_CLOSE_HOURS = 48
+UNANSWERED_REMINDER_HOURS = 4
 
 # Background Telegram identity resolver state
 TG_LOOKUP_FAIL_CACHE: Dict[int, float] = {}
@@ -85,13 +86,13 @@ CATEGORIES = [
 ]
 
 TIER_META = {
-    'b':  {'name': 'Biasa',      'code': 'B'},
-    'b+': {'name': 'Bos',        'code': 'B+'},
-    'a':  {'name': 'Along',      'code': 'A'},
-    's':  {'name': 'Sultan',     'code': 'S'},
-    'c+': {'name': 'Club',       'code': 'C+'},
-    'c':  {'name': 'Cepat Kaya', 'code': 'C'},
-    'p':  {'name': 'Partner',    'code': 'P'}
+    'b':  {'name': 'Biasa',      'code': 'B',  'queue': 120},
+    'b+': {'name': 'Bos',        'code': 'B+', 'queue': 30},
+    'a':  {'name': 'Along',      'code': 'A',  'queue': 15},
+    's':  {'name': 'Sultan',     'code': 'S',  'queue': 0},
+    'c+': {'name': 'Club',       'code': 'C+', 'queue': 0},
+    'c':  {'name': 'Cepat Kaya', 'code': 'C',  'queue': 120},
+    'p':  {'name': 'Partner',    'code': 'P',  'queue': 0}
 }
 
 app = Flask(__name__)
@@ -122,6 +123,38 @@ def format_duration(seconds: Union[int, float]) -> str:
     if secs > 0 and days == 0 and hours == 0:
         parts.append(f"{secs} second" + ("s" if secs != 1 else ""))
     return " ".join(parts)
+
+
+def get_active_hours() -> tuple:
+    start_h, end_h = 21, 18
+    path = os.path.join(SCRIPT_DIR, 'active_time.txt')
+    try:
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                parts = f.read().strip().split(',')
+                if len(parts) >= 2:
+                    start_h = int(parts[0])
+                    end_h = int(parts[1])
+    except Exception:
+        pass
+    return start_h, end_h
+
+
+def is_bot_active() -> bool:
+    start_h, end_h = get_active_hours()
+    now = datetime.datetime.now(TIMEZONE)
+    if start_h <= end_h:
+        return start_h <= now.hour < end_h
+    return now.hour >= start_h or now.hour < end_h
+
+
+def get_seconds_until_active() -> float:
+    start_h, _ = get_active_hours()
+    now = datetime.datetime.now(TIMEZONE)
+    target = now.replace(hour=start_h, minute=0, second=0, microsecond=0)
+    if now.hour >= start_h:
+        target += datetime.timedelta(days=1)
+    return max(0.0, (target - now).total_seconds())
 
 
 # ==========================================
@@ -182,6 +215,12 @@ def init_db():
                 recipient_id INTEGER NOT NULL,
                 last_sent_ts REAL NOT NULL,
                 PRIMARY KEY (ticket_id, recipient_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS ticket_sla_reminders (
+                ticket_id INTEGER PRIMARY KEY,
+                last_reminded_msg_id INTEGER NOT NULL,
+                reminded_at REAL NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS user_directory (
@@ -373,8 +412,8 @@ def preload_existing_identities():
             with open(sub_txt_path, 'r', encoding='utf-8') as f:
                 for line in f:
                     parts = line.strip().split(',')
-                    if parts and parts[0].isdigit():
-                        uids.add(int(parts[0]))
+                    if parts and parts[0].strip().isdigit():
+                        uids.add(int(parts[0].strip()))
         except Exception:
             pass
 
@@ -591,6 +630,18 @@ def save_banned_words(words_set: Set[str]):
             f.write(f"{w}\n")
 
 
+def load_json_list_file(filename: str) -> list:
+    path = os.path.join(SCRIPT_DIR, filename)
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
 def clear_user_pending_queues(target_uid: int) -> int:
     cleared = 0
     for q_file in ('persistent_queue_main.json', 'persistent_queue_market.json'):
@@ -611,6 +662,49 @@ def clear_user_pending_queues(target_uid: int) -> int:
         except Exception:
             pass
     return cleared
+
+
+def recalculate_main_queue_times(remaining_jobs: list):
+    """Recalculates scheduled_time on remaining Main Channel jobs and updates tier_times_main.json."""
+    now_tz = datetime.datetime.now(TIMEZONE)
+    now_ts = now_tz.timestamp()
+    base_delay = get_seconds_until_active() if not is_bot_active() else 0.0
+    start_ts = now_ts + base_delay
+    new_tier_times: Dict[str, float] = {}
+
+    for job in remaining_jobs:
+        t = str(job.get('tier', 'b')).lower()
+        q_dur = TIER_META.get(t, TIER_META['b']).get('queue', 120)
+        queue_start = max(start_ts, new_tier_times.get(t, start_ts))
+        new_sched = queue_start + q_dur
+        job['scheduled_time'] = new_sched
+        new_tier_times[t] = new_sched
+
+    tt_path = os.path.join(SCRIPT_DIR, 'tier_times_main.json')
+    current_tt: Dict[str, float] = {}
+    try:
+        if os.path.exists(tt_path):
+            with open(tt_path, 'r', encoding='utf-8') as f:
+                raw_tt = json.load(f)
+                if isinstance(raw_tt, dict):
+                    current_tt = {str(k): float(v) for k, v in raw_tt.items()}
+    except Exception:
+        pass
+
+    for t_key in list(current_tt.keys()):
+        if t_key in new_tier_times:
+            current_tt[t_key] = new_tier_times[t_key]
+        else:
+            current_tt[t_key] = now_ts
+    for t_key, sched in new_tier_times.items():
+        if t_key not in current_tt:
+            current_tt[t_key] = sched
+
+    try:
+        with open(tt_path, 'w', encoding='utf-8') as f:
+            json.dump(current_tt, f)
+    except Exception:
+        pass
 
 
 def sync_active_subscriptions_txt(target_uid: int, tier_code: Optional[str] = None, expiry: Optional[float] = None):
@@ -636,6 +730,97 @@ def sync_active_subscriptions_txt(target_uid: int, tier_code: Optional[str] = No
         lines.append(f"{target_uid},{tier_code},{expiry}\n")
     with open(path, 'w', encoding='utf-8') as f:
         f.writelines(lines)
+
+
+def collect_active_subscribers(conn: sqlite3.Connection) -> tuple:
+    """Merges SQLite subscriptions and legacy active_subscriptions.txt into one clean active list."""
+    now = time.time()
+    subs_by_uid: Dict[int, Dict[str, Any]] = {}
+    missing_uids: List[int] = []
+    dir_map = get_directory_map(conn)
+
+    for row in conn.execute("SELECT * FROM subscriptions WHERE expiry > ?", (now,)).fetchall():
+        uid = int(row['user_id'])
+        t_code = (row['tier'] or 'b').lower()
+        if t_code == 'partner':
+            t_code = 'p'
+        t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
+        d_info = dir_map.get(uid, {})
+        u_name = row['user_name'] or d_info.get('user_name') or ''
+        u_handle = row['username'] or d_info.get('username') or ''
+        if not (u_name or u_handle):
+            missing_uids.append(uid)
+        rem_sec = max(0.0, float(row['expiry']) - now)
+        subs_by_uid[uid] = {
+            'user_id': uid,
+            'user_name': u_name,
+            'username': u_handle,
+            'tier': t_code,
+            'tier_name': t_meta['name'],
+            'tier_code': t_meta['code'],
+            'method': row['method'] or 'Legacy',
+            'duration_days': int(row['duration_days']),
+            'started_at': float(row['started_at']),
+            'expiry': float(row['expiry']),
+            'remaining_seconds': rem_sec,
+            'remaining_str': format_duration(rem_sec)
+        }
+
+    sub_txt_path = os.path.join(SCRIPT_DIR, 'active_subscriptions.txt')
+    if os.path.exists(sub_txt_path):
+        try:
+            with open(sub_txt_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    try:
+                        raw = line.strip()
+                        if not raw or ',' not in raw:
+                            continue
+                        parts = raw.split(',')
+                        if len(parts) < 3 or not parts[0].strip().isdigit():
+                            continue
+                        uid = int(parts[0].strip())
+                        exp = float(parts[2].strip())
+                        if exp <= now:
+                            continue
+                        t_code = parts[1].strip().lower()
+                        if t_code == 'tier1':
+                            t_code = 's'
+                        elif t_code == 'tier2':
+                            t_code = 'a'
+                        elif t_code == 'club':
+                            t_code = 'c+'
+                        elif t_code == 'partner':
+                            t_code = 'p'
+
+                        if uid not in subs_by_uid or exp > subs_by_uid[uid]['expiry']:
+                            t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
+                            d_info = dir_map.get(uid, {})
+                            u_name = d_info.get('user_name') or ''
+                            u_handle = d_info.get('username') or ''
+                            if not (u_name or u_handle):
+                                missing_uids.append(uid)
+                            rem_sec = max(0.0, exp - now)
+                            subs_by_uid[uid] = {
+                                'user_id': uid,
+                                'user_name': u_name,
+                                'username': u_handle,
+                                'tier': t_code,
+                                'tier_name': t_meta['name'],
+                                'tier_code': t_meta['code'],
+                                'method': 'Partner' if t_code == 'p' else 'Legacy',
+                                'duration_days': None,
+                                'started_at': None,
+                                'expiry': exp,
+                                'remaining_seconds': rem_sec,
+                                'remaining_str': format_duration(rem_sec)
+                            }
+                    except Exception:
+                        continue
+        except Exception as e:
+            print(f"collect_active_subscribers txt error: {e}", flush=True)
+
+    ordered = sorted(subs_by_uid.values(), key=lambda x: x['expiry'])
+    return ordered, missing_uids
 
 
 def get_user_restriction_info(user_id: int) -> Dict[str, Any]:
@@ -929,7 +1114,7 @@ def delete_telegram_channel_message(channel_type: str, channel_id: str, message_
 
 
 # ==========================================
-# BACKGROUND WORKER: AUTO-CLOSE INACTIVE TICKETS
+# BACKGROUND WORKERS: AUTO-CLOSE & 4-HOUR SLA REMINDER
 # ==========================================
 
 def auto_close_worker():
@@ -970,6 +1155,79 @@ def auto_close_worker():
                         )
         except Exception as e:
             print(f"Auto-close worker error: {e}", flush=True)
+
+
+def ticket_sla_reminder_worker():
+    """Reminds Owner and all Admins if any open ticket waits 4+ hours without a staff reply."""
+    time.sleep(30)
+    threshold_sec = UNANSWERED_REMINDER_HOURS * 3600
+    while True:
+        try:
+            now = time.time()
+            reminders_to_send: List[Dict[str, Any]] = []
+            with get_db() as conn:
+                open_tickets = conn.execute(
+                    "SELECT * FROM tickets WHERE status != 'closed'"
+                ).fetchall()
+
+                for t in open_tickets:
+                    last_pub = conn.execute(
+                        "SELECT id, sender_role, created_at FROM messages "
+                        "WHERE ticket_id = ? AND is_internal = 0 AND sender_role != 'system' "
+                        "ORDER BY id DESC LIMIT 1",
+                        (t['id'],)
+                    ).fetchone()
+
+                    if not last_pub or last_pub['sender_role'] != 'user':
+                        continue
+
+                    wait_sec = now - float(last_pub['created_at'])
+                    if wait_sec < threshold_sec:
+                        continue
+
+                    rem_row = conn.execute(
+                        "SELECT last_reminded_msg_id FROM ticket_sla_reminders WHERE ticket_id = ?",
+                        (t['id'],)
+                    ).fetchone()
+                    if rem_row and int(rem_row['last_reminded_msg_id']) == int(last_pub['id']):
+                        continue
+
+                    assigned_name = 'Unassigned'
+                    if t['assigned_to']:
+                        a_role = t['assigned_role'] or get_user_role(int(t['assigned_to']))
+                        assigned_name = get_staff_profile(conn, int(t['assigned_to']), a_role)['display_name']
+
+                    conn.execute(
+                        "INSERT INTO ticket_sla_reminders (ticket_id, last_reminded_msg_id, reminded_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(ticket_id) DO UPDATE SET last_reminded_msg_id = excluded.last_reminded_msg_id, reminded_at = excluded.reminded_at",
+                        (t['id'], int(last_pub['id']), now)
+                    )
+                    conn.commit()
+
+                    reminders_to_send.append({
+                        'ticket_id': int(t['id']),
+                        'subject': t['subject'],
+                        'category': t['category'],
+                        'user_name': t['user_name'],
+                        'user_id': int(t['user_id']),
+                        'assigned_name': assigned_name,
+                        'wait_str': format_duration(wait_sec)
+                    })
+
+            for r in reminders_to_send:
+                msg = (
+                    f"⏰ <b>Unanswered Ticket Reminder (#{r['ticket_id']})</b>\n\n"
+                    f"This ticket has been waiting <b>{html.escape(r['wait_str'])}</b> without a staff reply.\n\n"
+                    f"<b>Category:</b> {html.escape(r['category'])}\n"
+                    f"<b>Subject:</b> {html.escape(r['subject'])}\n"
+                    f"<b>User:</b> {html.escape(r['user_name'])} (<code>{r['user_id']}</code>)\n"
+                    f"<b>Assigned To:</b> {html.escape(r['assigned_name'])}"
+                )
+                notify_managers(msg, ticket_id=r['ticket_id'], bypass_cooldown=True)
+        except Exception as e:
+            print(f"Ticket SLA reminder worker error: {e}", flush=True)
+
+        time.sleep(300)  # Check every 5 minutes
 
 
 # ==========================================
@@ -1162,9 +1420,11 @@ def api_me(tg_user):
         ).fetchone()['cnt']
 
     permissions = {
+        'view_overview': is_owner_role(role),
         'view_logs': is_staff_role(role),
         'view_log_identities': is_owner_role(role),
         'combo_punish': is_staff_role(role),
+        'force_post': is_admin_or_owner_role(role),
         'manage_timeouts': is_staff_role(role),
         'manage_bans': is_admin_or_owner_role(role),
         'manage_banned_words': is_admin_or_owner_role(role),
@@ -1203,6 +1463,221 @@ def api_toggle_availability(tg_user):
         )
         conn.commit()
     return jsonify({'ok': True, 'is_available': bool(is_avail)})
+
+
+# ==========================================
+# OWNER-ONLY: OVERVIEW DASHBOARD STATS
+# ==========================================
+
+@app.route('/api/owner/overview', methods=['GET'])
+@require_telegram_auth
+def api_owner_overview(tg_user):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    now = time.time()
+    now_tz = datetime.datetime.now(TIMEZONE)
+    today_start_ts = now_tz.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    last_24h_ts = now - 86400
+    sla_cutoff_sec = UNANSWERED_REMINDER_HOURS * 3600
+
+    with get_db() as conn:
+        # 1. Daily & 24h post counts
+        main_today = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'main' AND created_at >= ?",
+            (today_start_ts,)
+        ).fetchone()['cnt']
+        market_today = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'market' AND created_at >= ?",
+            (today_start_ts,)
+        ).fetchone()['cnt']
+        main_24h = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'main' AND created_at >= ?",
+            (last_24h_ts,)
+        ).fetchone()['cnt']
+        market_24h = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'market' AND created_at >= ?",
+            (last_24h_ts,)
+        ).fetchone()['cnt']
+
+        # 2. Active subscribers by tier & method
+        active_subs, missing_uids = collect_active_subscribers(conn)
+        tier_order = ['p', 's', 'a', 'b+', 'c+', 'c']
+        tier_counts_map: Dict[str, int] = {k: 0 for k in tier_order}
+        method_counts: Dict[str, int] = {'Stars': 0, 'Gift': 0, 'Partner': 0, 'Legacy': 0}
+
+        for s in active_subs:
+            t_code = s['tier']
+            tier_counts_map[t_code] = tier_counts_map.get(t_code, 0) + 1
+            m = s.get('method') or 'Legacy'
+            method_counts[m] = method_counts.get(m, 0) + 1
+
+        subs_by_tier = []
+        for t_code in tier_order:
+            meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
+            subs_by_tier.append({
+                'tier': t_code,
+                'name': meta['name'],
+                'code': meta['code'],
+                'count': tier_counts_map.get(t_code, 0)
+            })
+
+        # 3. Open tickets & 4h+ overdue count
+        open_rows = conn.execute("SELECT id, status, assigned_to FROM tickets WHERE status != 'closed'").fetchall()
+        t_unassigned = 0
+        t_assigned = 0
+        t_escalated = 0
+        t_overdue_4h = 0
+
+        for r in open_rows:
+            if r['status'] == 'escalated':
+                t_escalated += 1
+            elif r['status'] == 'assigned' and r['assigned_to']:
+                t_assigned += 1
+            else:
+                t_unassigned += 1
+
+            last_pub = conn.execute(
+                "SELECT sender_role, created_at FROM messages "
+                "WHERE ticket_id = ? AND is_internal = 0 AND sender_role != 'system' "
+                "ORDER BY id DESC LIMIT 1",
+                (r['id'],)
+            ).fetchone()
+            if last_pub and last_pub['sender_role'] == 'user' and (now - float(last_pub['created_at'])) >= sla_cutoff_sec:
+                t_overdue_4h += 1
+
+        closed_today = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM tickets WHERE status = 'closed' AND closed_at >= ?",
+            (today_start_ts,)
+        ).fetchone()['cnt']
+
+    if missing_uids:
+        queue_identity_lookups(missing_uids)
+
+    # 4. Bot queue counts (Main + Marketplace)
+    main_q = load_json_list_file('persistent_queue_main.json')
+    market_q = load_json_list_file('persistent_queue_market.json')
+
+    main_q_by_tier: Dict[str, int] = {}
+    for job in main_q:
+        t = str(job.get('tier', 'b')).lower()
+        main_q_by_tier[t] = main_q_by_tier.get(t, 0) + 1
+
+    main_queue_breakdown = []
+    for t_code in ['p', 's', 'a', 'b+', 'c+', 'b']:
+        cnt = main_q_by_tier.get(t_code, 0)
+        if cnt > 0:
+            meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
+            main_queue_breakdown.append({
+                'tier': t_code,
+                'name': meta['name'],
+                'code': meta['code'],
+                'count': cnt
+            })
+
+    start_h, end_h = get_active_hours()
+
+    return jsonify({
+        'generated_at': now,
+        'date_label': now_tz.strftime('%a, %d %b %Y'),
+        'posts': {
+            'main_today': main_today,
+            'market_today': market_today,
+            'total_today': main_today + market_today,
+            'main_24h': main_24h,
+            'market_24h': market_24h,
+            'total_24h': main_24h + market_24h
+        },
+        'subscribers': {
+            'total': len(active_subs),
+            'by_tier': subs_by_tier,
+            'by_method': method_counts
+        },
+        'tickets': {
+            'total_open': len(open_rows),
+            'unassigned': t_unassigned,
+            'assigned': t_assigned,
+            'escalated': t_escalated,
+            'overdue_4h': t_overdue_4h,
+            'closed_today': closed_today
+        },
+        'queues': {
+            'main_count': len(main_q),
+            'market_count': len(market_q),
+            'total_count': len(main_q) + len(market_q),
+            'main_by_tier': main_queue_breakdown,
+            'bot_active': is_bot_active(),
+            'active_hours': f"{start_h:02d}:00 - {end_h:02d}:00"
+        },
+        'moderation': {
+            'active_timeouts': len(load_timeouts()),
+            'banned_users': len(load_banned_users()),
+            'admins': len(get_admins_only()),
+            'moderators': len(get_moderators_only())
+        }
+    })
+
+
+# ==========================================
+# ADMIN & OWNER: FORCE POST MAIN QUEUE
+# ==========================================
+
+@app.route('/api/mod/force_post', methods=['POST'])
+@require_telegram_auth
+def api_force_post(tg_user):
+    if not is_admin_or_owner_role(tg_user['role']):
+        return jsonify({'error': 'Admins or Owner only.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    try:
+        count_to_post = int(data.get('count', 1))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Enter a valid number of posts to force post.'}), 400
+
+    if count_to_post <= 0:
+        return jsonify({'error': 'Count must be at least 1.'}), 400
+
+    pq_path = os.path.join(SCRIPT_DIR, 'persistent_queue_main.json')
+    pq = load_json_list_file('persistent_queue_main.json')
+    if not pq:
+        return jsonify({'error': 'The Main Channel queue is currently empty.'}), 400
+
+    pq.sort(key=lambda x: float(x.get('scheduled_time', 0)))
+    actual_count = min(count_to_post, len(pq))
+    now_ts = time.time()
+
+    to_post = pq[:actual_count]
+    remaining = pq[actual_count:]
+
+    # Mark chosen jobs due immediately so main.py's 5-second worker publishes them cleanly
+    for idx, job in enumerate(to_post):
+        job['scheduled_time'] = now_ts - 10 + (idx * 0.01)
+
+    recalculate_main_queue_times(remaining)
+    updated_queue = to_post + remaining
+
+    with open(pq_path, 'w', encoding='utf-8') as f:
+        json.dump(updated_queue, f, ensure_ascii=False, indent=4)
+
+    record_staff_action(
+        tg_user,
+        action_category='other',
+        action_type='Force Post',
+        channel_type='main',
+        details=f"Force posted {actual_count} queued Main Channel item(s) via dashboard ({len(remaining)} remaining)"
+    )
+    log_dashboard_action(
+        "Force Post",
+        tg_user,
+        0,
+        f"Force posted {actual_count} queued Main Channel post(s) ({len(remaining)} remaining in queue)"
+    )
+
+    return jsonify({
+        'ok': True,
+        'forced_count': actual_count,
+        'remaining_count': len(remaining)
+    })
 
 
 # ==========================================
@@ -1675,7 +2150,7 @@ def api_reopen_ticket(tg_user, ticket_id: int):
 
 
 # ==========================================
-# SEPARATE POST LOGS & COMBO PUNISH API
+# SEPARATE POST LOGS (DEFAULT LAST 24 HOURS) & COMBO PUNISH API
 # ==========================================
 
 @app.route('/api/logs', methods=['GET'])
@@ -1689,16 +2164,35 @@ def api_list_post_logs(tg_user):
     if channel not in ('main', 'market'):
         channel = 'main'
     search = (request.args.get('q') or '').strip().lower()
-    limit = min(max(int(request.args.get('limit', '60')), 1), 200)
+
+    # Default to previous 24 hours; pass hours=0 for All Time
+    try:
+        hours = int(request.args.get('hours', '24'))
+    except ValueError:
+        hours = 24
+    if hours < 0:
+        hours = 0
+
+    default_limit = 500 if hours > 0 else 150
+    try:
+        limit = min(max(int(request.args.get('limit', str(default_limit))), 1), 500)
+    except ValueError:
+        limit = default_limit
 
     watched_ids = load_id_file('watched_users.txt') if is_owner_role(role) else set()
     owner_view = is_owner_role(role)
 
+    sql = "SELECT * FROM post_logs WHERE channel_type = ?"
+    params: List[Any] = [channel]
+    if hours > 0:
+        cutoff_ts = time.time() - (hours * 3600)
+        sql += " AND created_at >= ?"
+        params.append(cutoff_ts)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit * 2 if search else limit)
+
     with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM post_logs WHERE channel_type = ? ORDER BY id DESC LIMIT ?",
-            (channel, limit * 2 if search else limit)
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
 
     logs = []
     for r in rows:
@@ -1740,7 +2234,15 @@ def api_list_post_logs(tg_user):
         if len(logs) >= limit:
             break
 
-    return jsonify({'logs': logs, 'channel': channel})
+    main_queue_count = len(load_json_list_file('persistent_queue_main.json')) if is_admin_or_owner_role(role) else None
+
+    return jsonify({
+        'logs': logs,
+        'channel': channel,
+        'hours': hours,
+        'count': len(logs),
+        'main_queue_count': main_queue_count
+    })
 
 
 @app.route('/api/logs/<int:log_id>/combo_punish', methods=['POST'])
@@ -2123,99 +2625,12 @@ def api_list_subscribers(tg_user):
     if not is_owner_role(tg_user['role']):
         return jsonify({'error': 'Owner only.'}), 403
 
-    now = time.time()
-    subs_by_uid: Dict[int, Dict[str, Any]] = {}
-    missing_uids: List[int] = []
-
     with get_db() as conn:
-        dir_map = get_directory_map(conn)
-
-        # 1. Read structured subscription records from SQLite
-        for row in conn.execute("SELECT * FROM subscriptions WHERE expiry > ?", (now,)).fetchall():
-            uid = int(row['user_id'])
-            t_code = (row['tier'] or 'b').lower()
-            if t_code == 'partner':
-                t_code = 'p'
-            t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
-            d_info = dir_map.get(uid, {})
-            u_name = row['user_name'] or d_info.get('user_name') or ''
-            u_handle = row['username'] or d_info.get('username') or ''
-            if not (u_name or u_handle):
-                missing_uids.append(uid)
-            rem_sec = max(0.0, float(row['expiry']) - now)
-            subs_by_uid[uid] = {
-                'user_id': uid,
-                'user_name': u_name,
-                'username': u_handle,
-                'tier': t_code,
-                'tier_name': t_meta['name'],
-                'tier_code': t_meta['code'],
-                'method': row['method'] or 'Legacy',
-                'duration_days': int(row['duration_days']),
-                'started_at': float(row['started_at']),
-                'expiry': float(row['expiry']),
-                'remaining_seconds': rem_sec,
-                'remaining_str': format_duration(rem_sec)
-            }
-
-        # 2. Merge any active Legacy entries from active_subscriptions.txt not yet in SQLite
-        sub_txt_path = os.path.join(SCRIPT_DIR, 'active_subscriptions.txt')
-        if os.path.exists(sub_txt_path):
-            try:
-                with open(sub_txt_path, 'r', encoding='utf-8') as f:
-                    for line in f:
-                        try:
-                            raw = line.strip()
-                            if not raw or ',' not in raw:
-                                continue
-                            parts = raw.split(',')
-                            if len(parts) < 3 or not parts[0].strip().isdigit():
-                                continue
-                            uid = int(parts[0].strip())
-                            exp = float(parts[2].strip())
-                            if exp <= now:
-                                continue
-                            t_code = parts[1].strip().lower()
-                            if t_code == 'tier1':
-                                t_code = 's'
-                            elif t_code == 'tier2':
-                                t_code = 'a'
-                            elif t_code == 'club':
-                                t_code = 'c+'
-                            elif t_code == 'partner':
-                                t_code = 'p'
-
-                            if uid not in subs_by_uid or exp > subs_by_uid[uid]['expiry']:
-                                t_meta = TIER_META.get(t_code, {'name': t_code.upper(), 'code': t_code.upper()})
-                                d_info = dir_map.get(uid, {})
-                                u_name = d_info.get('user_name') or ''
-                                u_handle = d_info.get('username') or ''
-                                if not (u_name or u_handle):
-                                    missing_uids.append(uid)
-                                rem_sec = max(0.0, exp - now)
-                                subs_by_uid[uid] = {
-                                    'user_id': uid,
-                                    'user_name': u_name,
-                                    'username': u_handle,
-                                    'tier': t_code,
-                                    'tier_name': t_meta['name'],
-                                    'tier_code': t_meta['code'],
-                                    'method': 'Partner' if t_code == 'p' else 'Legacy',
-                                    'duration_days': None,
-                                    'started_at': None,
-                                    'expiry': exp,
-                                    'remaining_seconds': rem_sec,
-                                    'remaining_str': format_duration(rem_sec)
-                                }
-                        except Exception:
-                            continue
-            except Exception as e:
-                print(f"api_list_subscribers txt error: {e}", flush=True)
+        ordered, missing_uids = collect_active_subscribers(conn)
 
     if missing_uids:
         queue_identity_lookups(missing_uids)
 
-    ordered = sorted(subs_by_uid.values(), key=lambda x: x['expiry'])
     return jsonify({'subscribers': ordered})
 
 
@@ -2676,6 +3091,7 @@ def api_list_staff_actions(tg_user):
 if __name__ == '__main__':
     init_db()
     threading.Thread(target=auto_close_worker, daemon=True).start()
+    threading.Thread(target=ticket_sla_reminder_worker, daemon=True).start()
     threading.Thread(target=identity_resolver_worker, daemon=True).start()
     preload_existing_identities()
     print(f"--- Dashboard & Ticket Mini App Backend listening on 0.0.0.0:{TICKET_APP_PORT} ---", flush=True)
