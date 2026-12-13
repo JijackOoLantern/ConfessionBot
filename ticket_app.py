@@ -74,6 +74,7 @@ MAX_OPEN_TICKETS_PER_USER = 2
 NOTIFY_COOLDOWN_SECONDS = 15
 AUTO_CLOSE_HOURS = 48
 UNANSWERED_REMINDER_HOURS = 4
+AI_MAX_EXAMPLES_PER_CLASS = 5
 
 # Background Telegram identity resolver state
 TG_LOOKUP_FAIL_CACHE: Dict[int, float] = {}
@@ -331,7 +332,8 @@ def init_db():
                 ai_verdict TEXT,
                 ai_confidence INTEGER,
                 ai_reason TEXT,
-                ai_checked_at REAL
+                ai_checked_at REAL,
+                ai_exclude_example INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS subscriptions (
@@ -378,7 +380,8 @@ def init_db():
             ('ai_verdict', 'TEXT'),
             ('ai_confidence', 'INTEGER'),
             ('ai_reason', 'TEXT'),
-            ('ai_checked_at', 'REAL')
+            ('ai_checked_at', 'REAL'),
+            ('ai_exclude_example', 'INTEGER NOT NULL DEFAULT 0')
         ]
         for col_name, col_type in ai_migrations:
             if col_name not in existing_cols:
@@ -388,6 +391,7 @@ def init_db():
         conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_post_logs_ch_created ON post_logs(channel_type, created_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_post_logs_ai ON post_logs(channel_type, ai_verdict, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_post_logs_ai_examples ON post_logs(channel_type, ai_exclude_example, ai_verdict, action_taken);
             CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_tickets_assigned ON tickets(assigned_to, status);
             CREATE INDEX IF NOT EXISTS idx_messages_ticket_id ON messages(ticket_id, id);
@@ -1097,7 +1101,7 @@ def pick_moderator_for_ticket(conn: sqlite3.Connection) -> Optional[int]:
 
 
 # ==========================================
-# LOCAL AI ENGINE (OLLAMA / GEMMA3:4B)
+# LOCAL AI ENGINE + LIVE FEW-SHOT LEARNING
 # ==========================================
 
 def has_ad_clues(text: str) -> bool:
@@ -1116,6 +1120,65 @@ def check_ollama_health() -> bool:
         return resp.status_code == 200
     except Exception:
         return False
+
+
+def get_ai_learning_examples(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    """
+    Fetches the latest human-reviewed Main Channel posts from post_logs:
+      - Dismissed AI flags -> NOT AN AD examples
+      - Removed/punished Main posts -> REAL AD examples
+    """
+    examples: List[Dict[str, Any]] = []
+
+    dismissed_rows = conn.execute(
+        "SELECT id, message_id, content, ai_reason, COALESCE(ai_checked_at, created_at) AS event_ts "
+        "FROM post_logs "
+        "WHERE channel_type = 'main' AND ai_verdict = 'dismissed' "
+        "AND COALESCE(ai_exclude_example, 0) = 0 "
+        "AND content IS NOT NULL AND TRIM(content) != '' "
+        "ORDER BY event_ts DESC, id DESC LIMIT ?",
+        (AI_MAX_EXAMPLES_PER_CLASS,)
+    ).fetchall()
+
+    for r in dismissed_rows:
+        raw_text = str(r['content'] or '').strip()
+        one_line = " ".join(raw_text.split())[:190]
+        examples.append({
+            'id': int(r['id']),
+            'message_id': int(r['message_id']),
+            'label': 'not_ad',
+            'content': raw_text,
+            'snippet': one_line,
+            'source_note': r['ai_reason'] or 'Dismissed by staff',
+            'event_ts': float(r['event_ts'] or 0)
+        })
+
+    ad_rows = conn.execute(
+        "SELECT id, message_id, content, actioned_by_name, action_taken, COALESCE(actioned_at, created_at) AS event_ts "
+        "FROM post_logs "
+        "WHERE channel_type = 'main' AND action_taken IS NOT NULL "
+        "AND COALESCE(ai_exclude_example, 0) = 0 "
+        "AND content IS NOT NULL AND TRIM(content) != '' "
+        "ORDER BY event_ts DESC, id DESC LIMIT ?",
+        (AI_MAX_EXAMPLES_PER_CLASS,)
+    ).fetchall()
+
+    for r in ad_rows:
+        raw_text = str(r['content'] or '').strip()
+        one_line = " ".join(raw_text.split())[:190]
+        by_who = r['actioned_by_name'] or 'Staff'
+        examples.append({
+            'id': int(r['id']),
+            'message_id': int(r['message_id']),
+            'label': 'real_ad',
+            'content': raw_text,
+            'snippet': one_line,
+            'source_note': f"Removed by {by_who}",
+            'event_ts': float(r['event_ts'] or 0)
+        })
+
+    examples.sort(key=lambda x: x['event_ts'], reverse=True)
+    return examples
 
 
 def query_ollama_chat(
@@ -1163,15 +1226,29 @@ def query_ollama_chat(
                 AI_HIGH_PRIORITY_WAITING = max(0, AI_HIGH_PRIORITY_WAITING - 1)
 
 
-def analyze_post_text_with_ai(text: str) -> Dict[str, Any]:
-    """Asks local gemma3:4b to classify whether a confession post is actually a commercial ad."""
+def analyze_post_text_with_ai(text: str, examples: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Asks local gemma3:4b to classify whether a confession post is a commercial ad, guided by live staff examples."""
     system_prompt = (
         "You are a moderator assistant for a university confession channel in Malaysia (UiTM Tapah). "
         "Determine if the post is an ADVERTISEMENT / COMMERCIAL OFFER (selling items, food orders, printing/runner/tutor services, "
         "preloved sales, paid promos, or asking people to PM/WhatsApp to buy/order) versus a normal student CONFESSION or question. "
-        "Asking for food recommendations or mentioning a price while complaining/asking is NOT an ad. "
-        "Reply ONLY with valid JSON: {\"verdict\": \"ad\" or \"clean\", \"confidence\": 0-100, \"reason\": \"short explanation\"}"
+        "Asking for food recommendations or mentioning a price while complaining/asking is NOT an ad."
     )
+
+    if examples:
+        ex_lines = ["\n\nPast decisions by human moderators on this channel (follow these local patterns closely):"]
+        for ex in examples:
+            clean_snip = ex['snippet'].replace('"', "'")
+            if ex['label'] == 'not_ad':
+                ex_lines.append(f'- NOT AN AD (Dismissed by staff): "{clean_snip}"')
+            else:
+                ex_lines.append(f'- REAL AD (Removed by staff): "{clean_snip}"')
+        system_prompt += "\n".join(ex_lines)
+
+    system_prompt += (
+        "\n\nReply ONLY with valid JSON: {\"verdict\": \"ad\" or \"clean\", \"confidence\": 0-100, \"reason\": \"short explanation\"}"
+    )
+
     raw = query_ollama_chat(
         system_prompt=system_prompt,
         user_prompt=text[:1500],
@@ -1226,6 +1303,7 @@ def ai_ad_scanner_worker():
                     "ORDER BY id DESC LIMIT 10",
                     (cutoff_ts,)
                 ).fetchall()
+                learned_examples = get_ai_learning_examples(conn) if rows else []
 
             if not rows:
                 time.sleep(6)
@@ -1263,17 +1341,18 @@ def ai_ad_scanner_worker():
                         conn.commit()
                     continue
 
-                # Step 2: Local AI semantic check
+                # Step 2: Local AI semantic check with live few-shot examples
                 try:
-                    res = analyze_post_text_with_ai(text)
+                    res = analyze_post_text_with_ai(text, examples=learned_examples)
                     with get_db() as conn:
                         conn.execute(
                             "UPDATE post_logs SET ai_verdict = ?, ai_confidence = ?, ai_reason = ?, ai_checked_at = ? WHERE id = ?",
                             (res['verdict'], res['confidence'], res['reason'], time.time(), log_id)
                         )
                         conn.commit()
+                        # Refresh examples in case a staff member dismissed/deleted a post mid-batch
+                        learned_examples = get_ai_learning_examples(conn)
                 except Exception as ai_err:
-                    # Leave ai_checked_at NULL if Ollama is temporarily offline so it retries later
                     print(f"AI ad scan skipped for log #{log_id}: {ai_err}", flush=True)
                     time.sleep(15)
                     break
@@ -1883,7 +1962,7 @@ def api_toggle_availability(tg_user):
 
 
 # ==========================================
-# OWNER-ONLY: OVERVIEW & AI SETTINGS
+# OWNER-ONLY: OVERVIEW, AI SETTINGS & LEARNED EXAMPLES
 # ==========================================
 
 @app.route('/api/owner/ai_settings', methods=['POST'])
@@ -1906,6 +1985,46 @@ def api_owner_ai_settings(tg_user):
     return jsonify({'ok': True, 'enabled': enabled, 'model': OLLAMA_MODEL})
 
 
+@app.route('/api/owner/ai_examples', methods=['GET'])
+@require_telegram_auth
+def api_owner_list_ai_examples(tg_user):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    with get_db() as conn:
+        examples = get_ai_learning_examples(conn)
+
+    return jsonify({
+        'examples': examples,
+        'max_per_class': AI_MAX_EXAMPLES_PER_CLASS
+    })
+
+
+@app.route('/api/owner/ai_examples/<int:log_id>', methods=['DELETE'])
+@require_telegram_auth
+def api_owner_remove_ai_example(tg_user, log_id: int):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    with get_db() as conn:
+        row = conn.execute("SELECT id, message_id, user_id FROM post_logs WHERE id = ?", (log_id,)).fetchone()
+        if not row:
+            return jsonify({'error': 'Log entry not found.'}), 404
+
+        conn.execute("UPDATE post_logs SET ai_exclude_example = 1 WHERE id = ?", (log_id,))
+        conn.commit()
+
+    record_staff_action(
+        tg_user,
+        action_category='other',
+        action_type='Remove AI Example',
+        target_id=int(row['user_id']),
+        channel_type='main',
+        details=f"Removed Msg #{row['message_id']} from AI few-shot training examples"
+    )
+    return jsonify({'ok': True, 'log_id': log_id})
+
+
 @app.route('/api/owner/overview', methods=['GET'])
 @require_telegram_auth
 def api_owner_overview(tg_user):
@@ -1919,7 +2038,7 @@ def api_owner_overview(tg_user):
     sla_cutoff_sec = UNANSWERED_REMINDER_HOURS * 3600
 
     with get_db() as conn:
-        # 1. Daily & 24h post counts + AI flagged counts
+        # 1. Daily & 24h post counts + AI flagged & learned counts
         main_today = conn.execute(
             "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'main' AND created_at >= ?",
             (today_start_ts,)
@@ -1946,6 +2065,7 @@ def api_owner_overview(tg_user):
             (today_start_ts,)
         ).fetchone()['cnt']
         ai_enabled = get_app_setting(conn, 'ai_ad_scan_enabled', '1') == '1'
+        learned_examples_count = len(get_ai_learning_examples(conn))
 
         # 2. Active subscribers by tier & method
         active_subs, missing_uids = collect_active_subscribers(conn)
@@ -2044,7 +2164,8 @@ def api_owner_overview(tg_user):
             'online': check_ollama_health(),
             'model': OLLAMA_MODEL,
             'flagged_pending': ai_flagged_pending,
-            'flagged_today': ai_flagged_today
+            'flagged_today': ai_flagged_today,
+            'learned_examples': learned_examples_count
         },
         'subscribers': {
             'total': len(active_subs),
@@ -2107,7 +2228,6 @@ def api_force_post(tg_user):
     to_post = pq[:actual_count]
     remaining = pq[actual_count:]
 
-    # Mark chosen jobs due immediately so main.py's 5-second worker publishes them cleanly
     for idx, job in enumerate(to_post):
         job['scheduled_time'] = now_ts - 10 + (idx * 0.01)
 
@@ -2165,7 +2285,6 @@ def api_list_tickets(tg_user):
                 (uid,)
             ).fetchall()
 
-        # Bulk-load staff display names & latest message previews (eliminates N+1 queries)
         staff_names: Dict[int, str] = {}
         for p_row in conn.execute("SELECT user_id, display_name FROM staff_profiles").fetchall():
             staff_names[int(p_row['user_id'])] = p_row['display_name']
@@ -2866,7 +2985,7 @@ def api_dismiss_ai_flag(tg_user, log_id: int):
         prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
         staff_name = prof['display_name']
         conn.execute(
-            "UPDATE post_logs SET ai_verdict = 'dismissed', ai_reason = ?, ai_checked_at = ? WHERE id = ?",
+            "UPDATE post_logs SET ai_verdict = 'dismissed', ai_reason = ?, ai_checked_at = ?, ai_exclude_example = 0 WHERE id = ?",
             (f"Dismissed by {staff_name}", time.time(), log_id)
         )
         conn.commit()
@@ -2877,7 +2996,7 @@ def api_dismiss_ai_flag(tg_user, log_id: int):
         action_type='Dismiss AI Flag',
         target_id=int(row['user_id']),
         channel_type='main',
-        details=f"Dismissed AI ad flag on Msg #{row['message_id']}"
+        details=f"Dismissed AI ad flag on Msg #{row['message_id']} (added to AI learning)"
     )
     return jsonify({'ok': True, 'log_id': log_id})
 
@@ -2926,7 +3045,7 @@ def api_combo_punish(tg_user, log_id: int):
 
         action_label = "Deleted + 1-Week Timeout" if deleted_ok else "1-Week Timeout (Post already deleted)"
         conn.execute(
-            "UPDATE post_logs SET actioned_by = ?, actioned_by_name = ?, action_taken = ?, actioned_at = ? WHERE id = ?",
+            "UPDATE post_logs SET actioned_by = ?, actioned_by_name = ?, action_taken = ?, actioned_at = ?, ai_exclude_example = 0 WHERE id = ?",
             (tg_user['id'], staff_name, action_label, now, log_id)
         )
         conn.commit()
@@ -3537,7 +3656,6 @@ def api_list_staff(tg_user):
     with get_db() as conn:
         dir_map = get_directory_map(conn)
 
-        # Open ticket counts per staff member in 1 query
         open_counts: Dict[int, int] = {}
         for c_row in conn.execute(
             "SELECT assigned_to, COUNT(*) AS cnt FROM tickets WHERE assigned_to IS NOT NULL AND status != 'closed' GROUP BY assigned_to"
