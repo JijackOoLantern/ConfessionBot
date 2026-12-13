@@ -43,7 +43,8 @@
       padding: 11px 14px; background: var(--secondary-bg);
       border-bottom: 1px solid var(--border); gap: 8px; flex-shrink: 0;
     }
-    .topbar-title { font-weight: 700; font-size: 15.5px; display: flex; align-items: center; gap: 7px; }
+    .topbar-title { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .topbar-controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
     .role-pill {
       font-size: 10.5px; font-weight: 700; padding: 2.5px 8px; border-radius: 999px;
       text-transform: uppercase; letter-spacing: 0.4px;
@@ -55,8 +56,13 @@
 
     .duty-btn {
       border: 1px solid var(--border); background: var(--bg); color: var(--text);
-      padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
-      cursor: pointer; display: flex; align-items: center; gap: 5px; white-space: nowrap;
+      padding: 5px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+    }
+    .duty-btn.restricted-on {
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+      color: #fbbf24;
     }
 
     .tabs {
@@ -119,6 +125,19 @@
       margin: 8px 0; padding: 9px 10px; border-radius: 8px;
       background: var(--bg); border: 1px solid var(--border);
       white-space: pre-wrap; word-break: break-word; font-size: 13.5px;
+    }
+    .deleted-content-box {
+      margin-top: 8px; padding: 9px 10px; border-radius: 8px;
+      background: var(--danger-bg); border: 1px solid var(--danger-border);
+      border-left: 3px solid var(--danger);
+    }
+    .deleted-content-label {
+      font-size: 11px; font-weight: 700; text-transform: uppercase;
+      color: #fca5a5; margin-bottom: 4px; letter-spacing: 0.3px;
+    }
+    .deleted-content-text {
+      white-space: pre-wrap; word-break: break-word;
+      font-size: 12.5px; color: var(--text); line-height: 1.4;
     }
     .log-photo {
       max-width: 100%; max-height: 260px; border-radius: 8px;
@@ -380,7 +399,10 @@
           <span id="appBrand">🎫 Support Desk</span>
           <span id="rolePill" class="role-pill">USER</span>
         </div>
-        <button id="dutyBtn" class="duty-btn hidden" onclick="toggleMyDuty()"></button>
+        <div class="topbar-controls">
+          <button id="restrictedBtn" class="duty-btn hidden" onclick="toggleRestrictedView()"></button>
+          <button id="dutyBtn" class="duty-btn hidden" onclick="toggleMyDuty()"></button>
+        </div>
       </div>
 
       <div id="tabsBar" class="tabs"></div>
@@ -723,6 +745,11 @@
     let ME = null;
     let PERMS = {};
     let MY_STAFF_PROFILE = null;
+    let RESTRICTED_VIEW = false;
+    try {
+      RESTRICTED_VIEW = localStorage.getItem('tapah_restricted_view') === '1';
+    } catch (_) {}
+
     let AI_META = { enabled: true, model: 'gemma3:4b' };
     let AI_EXAMPLES_OPEN = false;
     let AI_EXAMPLES_FILTER = 'all';
@@ -775,8 +802,13 @@
       return d.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     }
 
+    // Respects both role permission AND Owner's Restricted View toggle
+    function canSeeRealIdentity(basePermission) {
+      return Boolean(basePermission) && !RESTRICTED_VIEW;
+    }
+
     function renderUserIdentity(uid, name, username, showIdentity) {
-      if (!showIdentity) {
+      if (!canSeeRealIdentity(showIdentity)) {
         return `<div class="identity-block">User ID: <code>${uid}</code></div>`;
       }
       const cleanName = (name || '').trim();
@@ -793,6 +825,53 @@
           <div class="identity-sub">ID: <code>${uid}</code></div>
         </div>
       `;
+    }
+
+    function updateLogSearchPlaceholder() {
+      const inp = document.getElementById('logSearchInput');
+      if (!inp) return;
+      inp.placeholder = canSeeRealIdentity(PERMS.view_log_identities)
+        ? 'Search User ID, name, @username, msg ID, or text...'
+        : 'Search User ID, message ID, or text...';
+    }
+
+    function renderRestrictedBtn() {
+      const btn = document.getElementById('restrictedBtn');
+      if (!btn || ME.role !== 'owner') return;
+      btn.classList.remove('hidden');
+      if (RESTRICTED_VIEW) {
+        btn.textContent = '🙈 Restricted';
+        btn.classList.add('restricted-on');
+      } else {
+        btn.textContent = '👁️ Full View';
+        btn.classList.remove('restricted-on');
+      }
+    }
+
+    function toggleRestrictedView() {
+      RESTRICTED_VIEW = !RESTRICTED_VIEW;
+      try {
+        localStorage.setItem('tapah_restricted_view', RESTRICTED_VIEW ? '1' : '0');
+      } catch (_) {}
+
+      renderRestrictedBtn();
+      updateLogSearchPlaceholder();
+      populateStaffActionDropdown();
+
+      showToast(
+        RESTRICTED_VIEW
+          ? '🙈 Restricted View ON — names & @usernames hidden (User IDs only)'
+          : '👁️ Full View ON — names & @usernames visible'
+      );
+
+      if (ACTIVE_TICKET_ID) {
+        LAST_CHAT_HEADER_SIG = '';
+        LAST_MSG_ID = 0;
+        document.getElementById('messagesList').innerHTML = '';
+        fetchTicketState(true);
+      } else {
+        switchTab(CURRENT_TAB);
+      }
     }
 
     function openModal({ title, desc, showInput = false, inputType = 'text', inputPlaceholder = '', inputValue = '', confirmText = 'Confirm', confirmClass = '' }) {
@@ -863,6 +942,10 @@
         MY_STAFF_PROFILE = data.staff_profile;
         if (data.ai) AI_META = data.ai;
 
+        if (ME.role !== 'owner') {
+          RESTRICTED_VIEW = false;
+        }
+
         const isStaff = ['owner', 'admin', 'moderator'].includes(ME.role);
         document.getElementById('appBrand').textContent = isStaff ? '✨ Staff Dashboard' : '🎫 Support Desk';
 
@@ -878,6 +961,9 @@
           `<b>Username:</b> ${ME.username ? '@' + escapeHtml(ME.username) : 'Not set'}<br>` +
           `<b>Telegram ID:</b> <code>${ME.id}</code>`;
 
+        if (ME.role === 'owner') {
+          renderRestrictedBtn();
+        }
         if (isStaff) {
           renderDutyBtn();
           document.getElementById('ticketControls').classList.remove('hidden');
@@ -885,9 +971,7 @@
         if (PERMS.force_post) {
           document.getElementById('forcePostBar').classList.remove('hidden');
         }
-        if (PERMS.view_log_identities) {
-          document.getElementById('logSearchInput').placeholder = 'Search User ID, name, @username, msg ID, or text...';
-        }
+        updateLogSearchPlaceholder();
 
         buildTabs();
         buildModSubtabs();
@@ -1629,9 +1713,14 @@
         }
 
         box.innerHTML = list.map(t => {
-          const staffLine = ME.role === 'user'
-            ? `Handled by: ${escapeHtml(t.assigned_name)}`
-            : `User: ${escapeHtml(t.user_name)}${t.username ? ' (@' + escapeHtml(t.username) + ')' : ''} (#${t.user_id}) • Assigned: ${escapeHtml(t.assigned_name)}`;
+          let staffLine = '';
+          if (ME.role === 'user') {
+            staffLine = `Handled by: ${escapeHtml(t.assigned_name)}`;
+          } else if (RESTRICTED_VIEW) {
+            staffLine = `User ID: #${t.user_id} • Assigned: ${escapeHtml(t.assigned_name)}`;
+          } else {
+            staffLine = `User: ${escapeHtml(t.user_name)}${t.username ? ' (@' + escapeHtml(t.username) + ')' : ''} (#${t.user_id}) • Assigned: ${escapeHtml(t.assigned_name)}`;
+          }
 
           let restrBadges = '';
           if (t.user_restriction) {
@@ -1735,6 +1824,7 @@
         assigned_to: t.assigned_to,
         assigned_role: t.assigned_role,
         canReply: !!canReply,
+        restricted: RESTRICTED_VIEW,
         is_banned: !!r.is_banned,
         is_timed_out: !!r.is_timed_out,
         timeout_remaining: r.timeout_remaining || ''
@@ -1747,9 +1837,14 @@
       badge.className = `badge ${t.status}`;
 
       document.getElementById('chatTitle').textContent = `#${t.id} — ${t.subject}`;
-      const userBit = ME.role === 'user'
-        ? `Category: ${t.category} • Handled by: ${t.assigned_name}`
-        : `Category: ${t.category} • User: ${t.user_name} (${t.username ? '@' + t.username + ' | ' : ''}ID: ${t.user_id}) • Assigned: ${t.assigned_name}`;
+      let userBit = '';
+      if (ME.role === 'user') {
+        userBit = `Category: ${t.category} • Handled by: ${t.assigned_name}`;
+      } else if (RESTRICTED_VIEW) {
+        userBit = `Category: ${t.category} • User ID: ${t.user_id} • Assigned: ${t.assigned_name}`;
+      } else {
+        userBit = `Category: ${t.category} • User: ${t.user_name} (${t.username ? '@' + t.username + ' | ' : ''}ID: ${t.user_id}) • Assigned: ${t.assigned_name}`;
+      }
       document.getElementById('chatMeta').textContent = userBit;
 
       const restrBox = document.getElementById('chatRestrictionArea');
@@ -1946,8 +2041,12 @@
           }
 
           const internalTag = m.is_internal ? '🔒 Internal • ' : '';
+          const senderDisplay = (RESTRICTED_VIEW && ME.role !== 'user' && m.sender_role === 'user')
+            ? `User #${m.sender_id}`
+            : m.sender_label;
+
           wrap.innerHTML =
-            `<div class="msg-sender">${internalTag}${escapeHtml(m.sender_label)}</div>` +
+            `<div class="msg-sender">${internalTag}${escapeHtml(senderDisplay)}</div>` +
             `<div class="msg-bubble">${escapeHtml(m.body)}${mediaHtml}</div>` +
             `<div class="msg-time">${formatTime(m.created_at)}</div>`;
         }
@@ -2462,14 +2561,21 @@
 
     function populateStaffActionDropdown() {
       const sel = document.getElementById('actionActorFilter');
+      if (!sel) return;
       const currentVal = sel.value || 'all';
       const options = ['<option value="all">All Staff Members</option>'];
       for (const s of STAFF_CACHE) {
-        const realPart = s.real_name ? ` — ${s.real_name}` : '';
-        const handlePart = s.username ? ` (@${s.username})` : '';
-        options.push(
-          `<option value="${s.user_id}">[${s.role.toUpperCase()}] ${escapeHtml(s.display_name)}${escapeHtml(realPart)}${escapeHtml(handlePart)}</option>`
-        );
+        if (RESTRICTED_VIEW) {
+          options.push(
+            `<option value="${s.user_id}">[${s.role.toUpperCase()}] ${escapeHtml(s.display_name)} (ID: ${s.user_id})</option>`
+          );
+        } else {
+          const realPart = s.real_name ? ` — ${s.real_name}` : '';
+          const handlePart = s.username ? ` (@${s.username})` : '';
+          options.push(
+            `<option value="${s.user_id}">[${s.role.toUpperCase()}] ${escapeHtml(s.display_name)}${escapeHtml(realPart)}${escapeHtml(handlePart)}</option>`
+          );
+        }
       }
       sel.innerHTML = options.join('');
       sel.value = currentVal;
@@ -2574,6 +2680,29 @@
       return 'Dashboard';
     }
 
+    function renderStaffActionDetails(rawDetails) {
+      const text = String(rawDetails || '').trim();
+      if (!text) return '';
+
+      const marker = '\nDeleted Content:\n';
+      const idx = text.indexOf(marker);
+      if (idx !== -1) {
+        const summaryPart = text.slice(0, idx).trim();
+        const deletedPart = text.slice(idx + marker.length).trim();
+        return `
+          ${summaryPart ? `<div class="ticket-meta" style="margin-top:8px;">${escapeHtml(summaryPart)}</div>` : ''}
+          ${deletedPart ? `
+            <div class="deleted-content-box">
+              <div class="deleted-content-label">🗑 Deleted Content</div>
+              <div class="deleted-content-text">${escapeHtml(deletedPart)}</div>
+            </div>
+          ` : ''}
+        `;
+      }
+
+      return `<div class="log-body" style="margin-bottom:0; font-size:12.5px;">${escapeHtml(text)}</div>`;
+    }
+
     async function loadStaffActions() {
       const box = document.getElementById('staffActionsContainer');
       box.innerHTML = '<div class="empty-state">Loading staff actions...</div>';
@@ -2591,8 +2720,6 @@
 
         box.innerHTML = list.map(a => {
           const badge = getActionBadgeMeta(a.action_category);
-          const actorReal = a.actor_name ? escapeHtml(a.actor_name) : `User ${a.actor_id}`;
-          const actorHandle = a.actor_username ? ` <span class="identity-handle">@${escapeHtml(a.actor_username)}</span>` : '';
           const channelTag = a.channel_type
             ? `<span class="badge open">${a.channel_type === 'market' ? '🛒 Market' : '✏️ Main'}</span>`
             : '';
@@ -2600,15 +2727,32 @@
             ? `<span class="badge watched">⏳ ${escapeHtml(a.duration)}</span>`
             : '';
 
+          let actorSubHtml = '';
+          if (RESTRICTED_VIEW) {
+            actorSubHtml = `By ID: <code>${a.actor_id}</code>`;
+          } else {
+            const actorReal = a.actor_name ? escapeHtml(a.actor_name) : `User ${a.actor_id}`;
+            const actorHandle = a.actor_username ? ` <span class="identity-handle">@${escapeHtml(a.actor_username)}</span>` : '';
+            actorSubHtml = `By: ${actorReal}${actorHandle} • ID: <code>${a.actor_id}</code>`;
+          }
+
           let targetHtml = '';
           if (a.target_id !== null && a.target_id !== undefined) {
-            const tName = a.target_name ? escapeHtml(a.target_name) : `User ${a.target_id}`;
-            const tHandle = a.target_username ? ` <span class="identity-handle">@${escapeHtml(a.target_username)}</span>` : ' <span>(No username)</span>';
-            targetHtml = `
-              <div class="action-target-box">
-                <b>Target:</b> <span class="identity-name">${tName}</span>${tHandle} • ID: <code>${a.target_id}</code>
-              </div>
-            `;
+            if (RESTRICTED_VIEW) {
+              targetHtml = `
+                <div class="action-target-box">
+                  <b>Target User ID:</b> <code>${a.target_id}</code>
+                </div>
+              `;
+            } else {
+              const tName = a.target_name ? escapeHtml(a.target_name) : `User ${a.target_id}`;
+              const tHandle = a.target_username ? ` <span class="identity-handle">@${escapeHtml(a.target_username)}</span>` : ' <span>(No username)</span>';
+              targetHtml = `
+                <div class="action-target-box">
+                  <b>Target:</b> <span class="identity-name">${tName}</span>${tHandle} • ID: <code>${a.target_id}</code>
+                </div>
+              `;
+            }
           }
 
           return `
@@ -2628,13 +2772,11 @@
                   <span class="identity-name">${escapeHtml(a.actor_display_name)}</span>
                   <span class="badge legacy">${escapeHtml(formatSourceLabel(a.source))}</span>
                 </div>
-                <div class="identity-sub">
-                  By: ${actorReal}${actorHandle} • ID: <code>${a.actor_id}</code>
-                </div>
+                <div class="identity-sub">${actorSubHtml}</div>
               </div>
 
               ${targetHtml}
-              ${a.details ? `<div class="log-body" style="margin-bottom:0; font-size:12.5px;">${escapeHtml(a.details)}</div>` : ''}
+              ${renderStaffActionDetails(a.details)}
             </div>
           `;
         }).join('');
