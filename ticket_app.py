@@ -119,6 +119,8 @@ AD_CLUE_PATTERNS = [
     re.compile(r'(\+?6?01\d[\d\s\-]{7,10})')
 ]
 
+MSG_ID_PATTERN = re.compile(r'Msg #(\d+)')
+
 CATEGORIES = [
     "Report a Post",
     "Timeout / Ban Appeal",
@@ -390,6 +392,7 @@ def init_db():
         # Performance indexes for fast dashboard queries
         conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_post_logs_ch_created ON post_logs(channel_type, created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_post_logs_msg_id ON post_logs(message_id, user_id);
             CREATE INDEX IF NOT EXISTS idx_post_logs_ai ON post_logs(channel_type, ai_verdict, id DESC);
             CREATE INDEX IF NOT EXISTS idx_post_logs_ai_examples ON post_logs(channel_type, ai_exclude_example, ai_verdict, action_taken);
             CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC);
@@ -1350,7 +1353,6 @@ def ai_ad_scanner_worker():
                             (res['verdict'], res['confidence'], res['reason'], time.time(), log_id)
                         )
                         conn.commit()
-                        # Refresh examples in case a staff member dismissed/deleted a post mid-batch
                         learned_examples = get_ai_learning_examples(conn)
                 except Exception as ai_err:
                     print(f"AI ad scan skipped for log #{log_id}: {ai_err}", flush=True)
@@ -3052,6 +3054,18 @@ def api_combo_punish(tg_user, log_id: int):
 
     duration_str = format_duration(minutes * 60)
 
+    raw_content = (log_row['content'] or '').strip()
+    if not raw_content and str(log_row['content_type'] or '') == 'Photo':
+        raw_content = "[Photo post with no caption]"
+    content_preview = (raw_content[:500] + "...") if len(raw_content) > 500 else raw_content
+
+    details_text = (
+        f"{reason} (Msg #{log_row['message_id']} "
+        f"{'deleted' if deleted_ok else 'already gone'}, cleared {cleared_count} queued)"
+    )
+    if content_preview:
+        details_text += f"\nDeleted Content:\n{content_preview}"
+
     record_staff_action(
         tg_user,
         action_category='combo',
@@ -3059,7 +3073,7 @@ def api_combo_punish(tg_user, log_id: int):
         target_id=target_uid,
         channel_type=channel_type,
         duration=duration_str,
-        details=f"{reason} (Msg #{log_row['message_id']} {'deleted' if deleted_ok else 'already gone'}, cleared {cleared_count} queued)"
+        details=details_text
     )
 
     notify_user(
@@ -3783,6 +3797,30 @@ def api_list_staff_actions(tg_user):
         for p_row in conn.execute("SELECT user_id, display_name FROM staff_profiles").fetchall():
             staff_names[int(p_row['user_id'])] = p_row['display_name']
 
+        # Backfill deleted content from post_logs for older combo actions that only stored Msg #<id>
+        missing_msg_ids: Set[int] = set()
+        for r in rows:
+            det = str(r['details'] or '')
+            if (r['action_category'] in ('combo', 'deletion')) and 'Deleted Content:' not in det:
+                m = MSG_ID_PATTERN.search(det)
+                if m:
+                    missing_msg_ids.add(int(m.group(1)))
+
+        post_content_by_msg: Dict[int, str] = {}
+        if missing_msg_ids:
+            placeholders = ",".join("?" for _ in missing_msg_ids)
+            for p_row in conn.execute(
+                f"SELECT message_id, content, content_type FROM post_logs WHERE message_id IN ({placeholders}) ORDER BY id DESC",
+                list(missing_msg_ids)
+            ).fetchall():
+                mid = int(p_row['message_id'])
+                if mid not in post_content_by_msg:
+                    c_txt = (p_row['content'] or '').strip()
+                    if not c_txt and str(p_row['content_type'] or '') == 'Photo':
+                        c_txt = "[Photo post with no caption]"
+                    if c_txt:
+                        post_content_by_msg[mid] = (c_txt[:500] + "...") if len(c_txt) > 500 else c_txt
+
         actions = []
         for r in rows:
             a_id = int(r['actor_id'])
@@ -3808,6 +3846,14 @@ def api_list_staff_actions(tg_user):
                 if not (target_name or target_username):
                     missing_uids.append(t_id)
 
+            details_val = str(r['details'] or '')
+            if (r['action_category'] in ('combo', 'deletion')) and 'Deleted Content:' not in details_val:
+                m = MSG_ID_PATTERN.search(details_val)
+                if m:
+                    found_txt = post_content_by_msg.get(int(m.group(1)))
+                    if found_txt:
+                        details_val = f"{details_val}\nDeleted Content:\n{found_txt}"
+
             entry = {
                 'id': r['id'],
                 'actor_id': a_id,
@@ -3822,7 +3868,7 @@ def api_list_staff_actions(tg_user):
                 'target_username': target_username,
                 'channel_type': r['channel_type'],
                 'duration': r['duration'],
-                'details': r['details'] or '',
+                'details': details_val,
                 'source': r['source'] or 'dashboard',
                 'created_at': r['created_at']
             }
