@@ -1,7 +1,9 @@
 import os
 import sys
+import re
 import hmac
 import hashlib
+import gzip
 import json
 import time
 import uuid
@@ -11,7 +13,7 @@ import threading
 import urllib.parse
 import html
 from functools import wraps
-from typing import Optional, Dict, Any, Set, List, Union
+from typing import Optional, Dict, Any, Set, List, Union, Tuple
 
 import httpx
 import pytz
@@ -46,6 +48,9 @@ AD_CHANNEL_ID = (os.environ.get('AD_CHANNEL_ID') or '').strip()
 LOG_CHANNEL_ID = (os.environ.get('LOG_CHANNEL_ID') or '').strip()
 MOD_LOG_CHANNEL_ID = (os.environ.get('MOD_LOG_CHANNEL_ID') or '').strip()
 
+OLLAMA_BASE_URL = (os.environ.get('OLLAMA_BASE_URL') or 'http://127.0.0.1:11434').strip().rstrip('/')
+OLLAMA_MODEL = (os.environ.get('OLLAMA_MODEL') or 'gemma3:4b').strip()
+
 if not BOT_TOKEN or not OWNER_ID_STR:
     print("CRITICAL ERROR: BOT_TOKEN and OWNER_ID must be set in .env", flush=True)
     sys.exit(1)
@@ -77,6 +82,42 @@ IDENTITY_QUEUE: Set[int] = set()
 IDENTITY_LOCK = threading.Lock()
 IDENTITY_EVENT = threading.Event()
 
+# File modification-time cache for fast zero-overhead disk reads
+FILE_CACHE: Dict[str, Tuple[float, Any]] = {}
+FILE_CACHE_LOCK = threading.Lock()
+
+# Telegram getFile path cache (file_id -> (file_path, cached_ts))
+TG_FILE_PATH_CACHE: Dict[str, Tuple[str, float]] = {}
+TG_FILE_PATH_TTL = 2700  # 45 minutes
+
+# Shared pooled HTTP clients
+TG_HTTP_CLIENT = httpx.Client(
+    timeout=10.0,
+    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10)
+)
+OLLAMA_HTTP_CLIENT = httpx.Client(
+    timeout=45.0,
+    limits=httpx.Limits(max_connections=4, max_keepalive_connections=2)
+)
+
+# Local AI concurrency & priority controls (1 request at a time on 4-core CPU)
+AI_LOCK = threading.Lock()
+AI_HIGH_PRIORITY_WAITING = 0
+AI_PRIORITY_LOCK = threading.Lock()
+
+# Compiled Malaysian student ad-clue regex patterns (Step 1 fast pre-filter)
+AD_CLUE_PATTERNS = [
+    re.compile(r'\brm\s*\d+', re.IGNORECASE),
+    re.compile(r'\b\d+\s*(ringgit|sen)\b', re.IGNORECASE),
+    re.compile(r'\b(harga|price|promo|promosi|murah|diskaun|discount|free\s*delivery|cod|pickup|pick\s*up)\b', re.IGNORECASE),
+    re.compile(r'\b(jual|menjual|sewa|menyewa|preloved|pre-loved|open\s*order|open\s*slot|slot|servis|service)\b', re.IGNORECASE),
+    re.compile(r'\b(print|printing|runner|tutor|topup|top\s*up|swap|for\s*sale|wts|wtb|ready\s*stock|preorder|pre-order|tempah|booking)\b', re.IGNORECASE),
+    re.compile(r'\b(ws|whatsapp|whatapps|wasap|pm|dm|contact|hubungi|order|beli)\b', re.IGNORECASE),
+    re.compile(r'(https?://|www\.|t\.me/|wa\.me/|shopee\.com|tiktok\.com|instagram\.com)', re.IGNORECASE),
+    re.compile(r'@[a-zA-Z0-9_]{4,}'),
+    re.compile(r'(\+?6?01\d[\d\s\-]{7,10})')
+]
+
 CATEGORIES = [
     "Report a Post",
     "Timeout / Ban Appeal",
@@ -97,6 +138,42 @@ TIER_META = {
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = MAX_FILE_BYTES
+
+
+# ==========================================
+# RESPONSE GZIP COMPRESSION (SPEEDS UP MINI APP OVER TUNNEL)
+# ==========================================
+
+@app.after_request
+def compress_response(response: Response) -> Response:
+    try:
+        if (
+            response.status_code < 200
+            or response.status_code >= 300
+            or response.direct_passthrough
+            or 'Content-Encoding' in response.headers
+            or 'gzip' not in request.headers.get('Accept-Encoding', '').lower()
+        ):
+            return response
+
+        ctype = response.headers.get('Content-Type', '')
+        if not ('application/json' in ctype or 'text/html' in ctype or 'text/plain' in ctype):
+            return response
+
+        raw = response.get_data()
+        if len(raw) < 1024:
+            return response
+
+        compressed = gzip.compress(raw, compresslevel=5)
+        response.set_data(compressed)
+        response.headers['Content-Encoding'] = 'gzip'
+        response.headers['Content-Length'] = str(len(compressed))
+        vary = response.headers.get('Vary', '')
+        if 'Accept-Encoding' not in vary:
+            response.headers['Vary'] = f"{vary}, Accept-Encoding".strip(', ')
+    except Exception:
+        pass
+    return response
 
 
 # ==========================================
@@ -165,6 +242,9 @@ def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    conn.execute("PRAGMA cache_size = -16000;")
     return conn
 
 
@@ -247,7 +327,11 @@ def init_db():
                 actioned_by INTEGER,
                 actioned_by_name TEXT,
                 action_taken TEXT,
-                actioned_at REAL
+                actioned_at REAL,
+                ai_verdict TEXT,
+                ai_confidence INTEGER,
+                ai_reason TEXT,
+                ai_checked_at REAL
             );
 
             CREATE TABLE IF NOT EXISTS subscriptions (
@@ -278,8 +362,66 @@ def init_db():
                 source TEXT NOT NULL DEFAULT 'dashboard',
                 created_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            );
         """)
+
+        # Migrate existing post_logs table if AI columns are missing
+        existing_cols = {
+            row['name'] for row in conn.execute("PRAGMA table_info(post_logs)").fetchall()
+        }
+        ai_migrations = [
+            ('ai_verdict', 'TEXT'),
+            ('ai_confidence', 'INTEGER'),
+            ('ai_reason', 'TEXT'),
+            ('ai_checked_at', 'REAL')
+        ]
+        for col_name, col_type in ai_migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE post_logs ADD COLUMN {col_name} {col_type};")
+
+        # Performance indexes for fast dashboard queries
+        conn.executescript("""
+            CREATE INDEX IF NOT EXISTS idx_post_logs_ch_created ON post_logs(channel_type, created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_post_logs_ai ON post_logs(channel_type, ai_verdict, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_tickets_assigned ON tickets(assigned_to, status);
+            CREATE INDEX IF NOT EXISTS idx_messages_ticket_id ON messages(ticket_id, id);
+            CREATE INDEX IF NOT EXISTS idx_staff_actions_created ON staff_actions(id DESC);
+        """)
+
+        # Default AI setting: enabled
+        conn.execute(
+            "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES ('ai_ad_scan_enabled', '1', ?)",
+            (time.time(),)
+        )
         conn.commit()
+
+
+def get_app_setting(conn: sqlite3.Connection, key: str, default: str = '') -> str:
+    row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return str(row['value']) if row else default
+
+
+def set_app_setting(conn: sqlite3.Connection, key: str, value: str):
+    conn.execute(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        (key, str(value), time.time())
+    )
+    conn.commit()
+
+
+def is_ai_scan_enabled() -> bool:
+    try:
+        with get_db() as conn:
+            return get_app_setting(conn, 'ai_ad_scan_enabled', '1') == '1'
+    except Exception:
+        return True
 
 
 def upsert_user_directory_from_tg(tg_user: Dict[str, Any]):
@@ -352,47 +494,47 @@ def identity_resolver_worker():
                 if not to_fetch:
                     continue
 
-                with httpx.Client(timeout=4.0) as client:
-                    for uid in to_fetch:
-                        found = False
-                        now = time.time()
-                        for token in VALID_BOT_TOKENS:
-                            try:
-                                resp = client.get(
-                                    f"https://api.telegram.org/bot{token}/getChat",
-                                    params={'chat_id': uid}
-                                )
-                                data = resp.json()
-                                if data.get('ok') and data.get('result'):
-                                    res = data['result']
-                                    first = str(res.get('first_name') or '').strip()
-                                    last = str(res.get('last_name') or '').strip()
-                                    full_name = f"{first} {last}".strip()
-                                    username = str(res.get('username') or '').strip()
-                                    if full_name or username:
-                                        with get_db() as conn:
-                                            conn.execute(
-                                                "INSERT INTO user_directory (user_id, user_name, username, updated_at) VALUES (?, ?, ?, ?) "
-                                                "ON CONFLICT(user_id) DO UPDATE SET user_name = excluded.user_name, username = excluded.username, updated_at = excluded.updated_at",
-                                                (uid, full_name, username, now)
-                                            )
-                                            conn.execute(
-                                                "UPDATE subscriptions SET "
-                                                "user_name = CASE WHEN user_name IS NULL OR user_name = '' THEN ? ELSE user_name END, "
-                                                "username = CASE WHEN username IS NULL OR username = '' THEN ? ELSE username END "
-                                                "WHERE user_id = ?",
-                                                (full_name, username, uid)
-                                            )
-                                            conn.commit()
-                                        TG_LOOKUP_FAIL_CACHE.pop(uid, None)
-                                        found = True
-                                        break
-                            except Exception:
-                                continue
+                for uid in to_fetch:
+                    found = False
+                    now = time.time()
+                    for token in VALID_BOT_TOKENS:
+                        try:
+                            resp = TG_HTTP_CLIENT.get(
+                                f"https://api.telegram.org/bot{token}/getChat",
+                                params={'chat_id': uid},
+                                timeout=4.0
+                            )
+                            data = resp.json()
+                            if data.get('ok') and data.get('result'):
+                                res = data['result']
+                                first = str(res.get('first_name') or '').strip()
+                                last = str(res.get('last_name') or '').strip()
+                                full_name = f"{first} {last}".strip()
+                                username = str(res.get('username') or '').strip()
+                                if full_name or username:
+                                    with get_db() as conn:
+                                        conn.execute(
+                                            "INSERT INTO user_directory (user_id, user_name, username, updated_at) VALUES (?, ?, ?, ?) "
+                                            "ON CONFLICT(user_id) DO UPDATE SET user_name = excluded.user_name, username = excluded.username, updated_at = excluded.updated_at",
+                                            (uid, full_name, username, now)
+                                        )
+                                        conn.execute(
+                                            "UPDATE subscriptions SET "
+                                            "user_name = CASE WHEN user_name IS NULL OR user_name = '' THEN ? ELSE user_name END, "
+                                            "username = CASE WHEN username IS NULL OR username = '' THEN ? ELSE username END "
+                                            "WHERE user_id = ?",
+                                            (full_name, username, uid)
+                                        )
+                                        conn.commit()
+                                    TG_LOOKUP_FAIL_CACHE.pop(uid, None)
+                                    found = True
+                                    break
+                        except Exception:
+                            continue
 
-                        if not found:
-                            TG_LOOKUP_FAIL_CACHE[uid] = now
-                        time.sleep(0.05)
+                    if not found:
+                        TG_LOOKUP_FAIL_CACHE[uid] = now
+                    time.sleep(0.05)
             except Exception as e:
                 print(f"Identity resolver worker error: {e}", flush=True)
 
@@ -472,22 +614,38 @@ def record_staff_action(
 
 
 # ==========================================
-# SHARED FILE READERS / WRITERS (SYNCED WITH BOTS)
+# SHARED FILE READERS / WRITERS (WITH MTIME CACHE)
 # ==========================================
 
+def invalidate_file_cache(filename: str):
+    with FILE_CACHE_LOCK:
+        FILE_CACHE.pop(filename, None)
+
+
 def load_id_file(filename: str) -> Set[int]:
-    ids: Set[int] = set()
     path = os.path.join(SCRIPT_DIR, filename)
+    if not os.path.exists(path):
+        return set()
     try:
-        if os.path.exists(path):
-            with open(path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    s = line.strip()
-                    if s.isdigit():
-                        ids.add(int(s))
+        mtime = os.path.getmtime(path)
+        with FILE_CACHE_LOCK:
+            cached = FILE_CACHE.get(filename)
+            if cached and cached[0] == mtime:
+                return set(cached[1])
+
+        ids: Set[int] = set()
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                s = line.strip()
+                if s.isdigit():
+                    ids.add(int(s))
+
+        with FILE_CACHE_LOCK:
+            FILE_CACHE[filename] = (mtime, set(ids))
+        return ids
     except Exception as e:
         print(f"load_id_file({filename}) error: {e}", flush=True)
-    return ids
+        return set()
 
 
 def save_id_file(filename: str, id_set: Set[int]):
@@ -495,6 +653,7 @@ def save_id_file(filename: str, id_set: Set[int]):
     with open(path, 'w', encoding='utf-8') as f:
         for uid in sorted(id_set):
             f.write(f"{uid}\n")
+    invalidate_file_cache(filename)
 
 
 def get_admins_only() -> Set[int]:
@@ -534,12 +693,22 @@ def is_staff_role(role: str) -> bool:
 
 
 def load_timeouts() -> Dict[int, Dict[str, Union[float, str]]]:
-    timeouts: Dict[int, Dict[str, Union[float, str]]] = {}
     path = os.path.join(SCRIPT_DIR, 'timeouts.txt')
     now = time.time()
     if not os.path.exists(path):
-        return timeouts
+        return {}
     try:
+        mtime = os.path.getmtime(path)
+        with FILE_CACHE_LOCK:
+            cached = FILE_CACHE.get('timeouts.txt')
+            if cached and cached[0] == mtime:
+                return {
+                    uid: dict(data)
+                    for uid, data in cached[1].items()
+                    if float(data['expiry']) > now
+                }
+
+        timeouts: Dict[int, Dict[str, Union[float, str]]] = {}
         with open(path, 'r', encoding='utf-8') as f:
             for line in f:
                 try:
@@ -557,9 +726,13 @@ def load_timeouts() -> Dict[int, Dict[str, Union[float, str]]]:
                         timeouts[uid] = {'expiry': expiry, 'reason': reason or "No reason provided."}
                 except Exception:
                     continue
+
+        with FILE_CACHE_LOCK:
+            FILE_CACHE['timeouts.txt'] = (mtime, {uid: dict(d) for uid, d in timeouts.items()})
+        return timeouts
     except Exception as e:
         print(f"load_timeouts error: {e}", flush=True)
-    return timeouts
+        return {}
 
 
 def save_timeouts(timeouts_dict: Dict[int, Dict[str, Union[float, str]]]):
@@ -570,14 +743,21 @@ def save_timeouts(timeouts_dict: Dict[int, Dict[str, Union[float, str]]]):
             if float(data['expiry']) > now:
                 clean_reason = str(data['reason']).replace('\n', ' ').strip() or "No reason provided."
                 f.write(f"{uid},{data['expiry']},{clean_reason}\n")
+    invalidate_file_cache('timeouts.txt')
 
 
 def load_banned_users() -> Dict[int, str]:
-    banned: Dict[int, str] = {}
     path = os.path.join(SCRIPT_DIR, 'banned_users.txt')
     if not os.path.exists(path):
-        return banned
+        return {}
     try:
+        mtime = os.path.getmtime(path)
+        with FILE_CACHE_LOCK:
+            cached = FILE_CACHE.get('banned_users.txt')
+            if cached and cached[0] == mtime:
+                return dict(cached[1])
+
+        banned: Dict[int, str] = {}
         with open(path, 'r', encoding='utf-8') as f:
             for line in f:
                 try:
@@ -595,9 +775,13 @@ def load_banned_users() -> Dict[int, str]:
                         banned[int(uid_str)] = reason or "No reason provided."
                 except Exception:
                     continue
+
+        with FILE_CACHE_LOCK:
+            FILE_CACHE['banned_users.txt'] = (mtime, dict(banned))
+        return banned
     except Exception as e:
         print(f"load_banned_users error: {e}", flush=True)
-    return banned
+        return {}
 
 
 def save_banned_users(banned_dict: Dict[int, str]):
@@ -606,21 +790,32 @@ def save_banned_users(banned_dict: Dict[int, str]):
         for uid, reason in banned_dict.items():
             clean_reason = str(reason).replace('\n', ' ').strip() or "No reason provided."
             f.write(f"{uid},{clean_reason}\n")
+    invalidate_file_cache('banned_users.txt')
 
 
 def load_banned_words() -> Set[str]:
-    words: Set[str] = set()
     path = os.path.join(SCRIPT_DIR, 'banned_words.txt')
+    if not os.path.exists(path):
+        return set()
     try:
-        if os.path.exists(path):
-            with open(path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    w = line.strip().lower()
-                    if w:
-                        words.add(w)
+        mtime = os.path.getmtime(path)
+        with FILE_CACHE_LOCK:
+            cached = FILE_CACHE.get('banned_words.txt')
+            if cached and cached[0] == mtime:
+                return set(cached[1])
+
+        words: Set[str] = set()
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                w = line.strip().lower()
+                if w:
+                    words.add(w)
+
+        with FILE_CACHE_LOCK:
+            FILE_CACHE['banned_words.txt'] = (mtime, set(words))
+        return words
     except Exception:
-        pass
-    return words
+        return set()
 
 
 def save_banned_words(words_set: Set[str]):
@@ -628,6 +823,7 @@ def save_banned_words(words_set: Set[str]):
     with open(path, 'w', encoding='utf-8') as f:
         for w in sorted(words_set):
             f.write(f"{w}\n")
+    invalidate_file_cache('banned_words.txt')
 
 
 def load_json_list_file(filename: str) -> list:
@@ -823,11 +1019,7 @@ def collect_active_subscribers(conn: sqlite3.Connection) -> tuple:
     return ordered, missing_uids
 
 
-def get_user_restriction_info(user_id: int) -> Dict[str, Any]:
-    banned = load_banned_users()
-    timeouts = load_timeouts()
-    now = time.time()
-
+def build_restriction_info(user_id: int, banned: Dict[int, str], timeouts: Dict[int, Dict[str, Union[float, str]]], now: float) -> Dict[str, Any]:
     is_banned = user_id in banned
     ban_reason = banned.get(user_id, '') if is_banned else ''
 
@@ -849,6 +1041,10 @@ def get_user_restriction_info(user_id: int) -> Dict[str, Any]:
         'timeout_remaining': timeout_remaining,
         'timeout_reason': timeout_reason
     }
+
+
+def get_user_restriction_info(user_id: int) -> Dict[str, Any]:
+    return build_restriction_info(user_id, load_banned_users(), load_timeouts(), time.time())
 
 
 def get_staff_profile(conn: sqlite3.Connection, user_id: int, role: str) -> Dict[str, Any]:
@@ -898,6 +1094,194 @@ def pick_moderator_for_ticket(conn: sqlite3.Connection) -> Optional[int]:
 
     candidates.sort(key=lambda x: (x[0], x[1], x[2]))
     return candidates[0][2]
+
+
+# ==========================================
+# LOCAL AI ENGINE (OLLAMA / GEMMA3:4B)
+# ==========================================
+
+def has_ad_clues(text: str) -> bool:
+    """Fast Step-1 filter: checks if text contains any commercial/ad signal before calling AI."""
+    if not text or not text.strip():
+        return False
+    for pat in AD_CLUE_PATTERNS:
+        if pat.search(text):
+            return True
+    return False
+
+
+def check_ollama_health() -> bool:
+    try:
+        resp = OLLAMA_HTTP_CLIENT.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=2.0)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def query_ollama_chat(
+    system_prompt: str,
+    user_prompt: str,
+    json_mode: bool = False,
+    max_tokens: int = 180,
+    temperature: float = 0.2,
+    high_priority: bool = False
+) -> str:
+    global AI_HIGH_PRIORITY_WAITING
+
+    if high_priority:
+        with AI_PRIORITY_LOCK:
+            AI_HIGH_PRIORITY_WAITING += 1
+
+    try:
+        with AI_LOCK:
+            payload: Dict[str, Any] = {
+                "model": OLLAMA_MODEL,
+                "stream": False,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                "options": {
+                    "num_thread": 3,
+                    "num_ctx": 2048,
+                    "num_predict": max_tokens,
+                    "temperature": temperature
+                }
+            }
+            if json_mode:
+                payload["format"] = "json"
+            if OLLAMA_MODEL.startswith("qwen3"):
+                payload["think"] = False
+
+            resp = OLLAMA_HTTP_CLIENT.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload, timeout=45.0)
+            resp.raise_for_status()
+            data = resp.json()
+            return str(data.get("message", {}).get("content", "")).strip()
+    finally:
+        if high_priority:
+            with AI_PRIORITY_LOCK:
+                AI_HIGH_PRIORITY_WAITING = max(0, AI_HIGH_PRIORITY_WAITING - 1)
+
+
+def analyze_post_text_with_ai(text: str) -> Dict[str, Any]:
+    """Asks local gemma3:4b to classify whether a confession post is actually a commercial ad."""
+    system_prompt = (
+        "You are a moderator assistant for a university confession channel in Malaysia (UiTM Tapah). "
+        "Determine if the post is an ADVERTISEMENT / COMMERCIAL OFFER (selling items, food orders, printing/runner/tutor services, "
+        "preloved sales, paid promos, or asking people to PM/WhatsApp to buy/order) versus a normal student CONFESSION or question. "
+        "Asking for food recommendations or mentioning a price while complaining/asking is NOT an ad. "
+        "Reply ONLY with valid JSON: {\"verdict\": \"ad\" or \"clean\", \"confidence\": 0-100, \"reason\": \"short explanation\"}"
+    )
+    raw = query_ollama_chat(
+        system_prompt=system_prompt,
+        user_prompt=text[:1500],
+        json_mode=True,
+        max_tokens=110,
+        temperature=0.1,
+        high_priority=False
+    )
+    parsed = json.loads(raw)
+    raw_verdict = str(parsed.get("verdict", "clean")).strip().lower()
+    try:
+        confidence = int(parsed.get("confidence", 0))
+    except (TypeError, ValueError):
+        confidence = 0
+    confidence = max(0, min(100, confidence))
+    reason = str(parsed.get("reason", "")).strip()[:220]
+
+    if raw_verdict == "ad" and confidence >= 75:
+        verdict = "ad"
+    elif (raw_verdict == "ad" and confidence >= 50) or raw_verdict == "maybe":
+        verdict = "maybe"
+    else:
+        verdict = "clean"
+
+    return {
+        "verdict": verdict,
+        "confidence": confidence,
+        "reason": reason or ("Detected commercial/promotional intent." if verdict != "clean" else "Normal confession.")
+    }
+
+
+def ai_ad_scanner_worker():
+    """Background worker that checks new non-partner Main Channel posts for disguised ads."""
+    time.sleep(8)
+    while True:
+        try:
+            if not is_ai_scan_enabled():
+                time.sleep(10)
+                continue
+
+            # Yield to any interactive staff ticket draft request
+            with AI_PRIORITY_LOCK:
+                if AI_HIGH_PRIORITY_WAITING > 0:
+                    time.sleep(2)
+                    continue
+
+            cutoff_ts = time.time() - 86400  # Only scan posts from last 24h
+            with get_db() as conn:
+                rows = conn.execute(
+                    "SELECT id, content, is_partner, user_tier FROM post_logs "
+                    "WHERE channel_type = 'main' AND ai_checked_at IS NULL AND action_taken IS NULL AND created_at >= ? "
+                    "ORDER BY id DESC LIMIT 10",
+                    (cutoff_ts,)
+                ).fetchall()
+
+            if not rows:
+                time.sleep(6)
+                continue
+
+            for r in rows:
+                with AI_PRIORITY_LOCK:
+                    if AI_HIGH_PRIORITY_WAITING > 0:
+                        break
+                if not is_ai_scan_enabled():
+                    break
+
+                log_id = int(r['id'])
+                is_partner = bool(r['is_partner']) or str(r['user_tier'] or '').lower() == 'p'
+                text = (r['content'] or '').strip()
+                now = time.time()
+
+                # Partners are allowed to advertise in Main Channel
+                if is_partner:
+                    with get_db() as conn:
+                        conn.execute(
+                            "UPDATE post_logs SET ai_verdict = 'clean', ai_confidence = 0, ai_reason = 'Verified Partner (ads allowed)', ai_checked_at = ? WHERE id = ?",
+                            (now, log_id)
+                        )
+                        conn.commit()
+                    continue
+
+                # Step 1: Fast clue filter (0 AI CPU for obvious non-ads)
+                if not has_ad_clues(text):
+                    with get_db() as conn:
+                        conn.execute(
+                            "UPDATE post_logs SET ai_verdict = 'clean', ai_confidence = 0, ai_reason = 'No ad clues detected', ai_checked_at = ? WHERE id = ?",
+                            (now, log_id)
+                        )
+                        conn.commit()
+                    continue
+
+                # Step 2: Local AI semantic check
+                try:
+                    res = analyze_post_text_with_ai(text)
+                    with get_db() as conn:
+                        conn.execute(
+                            "UPDATE post_logs SET ai_verdict = ?, ai_confidence = ?, ai_reason = ?, ai_checked_at = ? WHERE id = ?",
+                            (res['verdict'], res['confidence'], res['reason'], time.time(), log_id)
+                        )
+                        conn.commit()
+                except Exception as ai_err:
+                    # Leave ai_checked_at NULL if Ollama is temporarily offline so it retries later
+                    print(f"AI ad scan skipped for log #{log_id}: {ai_err}", flush=True)
+                    time.sleep(15)
+                    break
+
+                time.sleep(0.3)
+        except Exception as e:
+            print(f"AI ad scanner worker error: {e}", flush=True)
+            time.sleep(10)
 
 
 # ==========================================
@@ -1011,10 +1395,9 @@ def _send_telegram_bg(chat_id: int, text: str, ticket_id: Optional[int] = None, 
         }
 
     try:
-        with httpx.Client(timeout=10.0) as client:
-            resp = client.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload)
-            if resp.status_code != 200 and MARKET_BOT_TOKEN:
-                client.post(f"https://api.telegram.org/bot{MARKET_BOT_TOKEN}/sendMessage", json=payload)
+        resp = TG_HTTP_CLIENT.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage", json=payload)
+        if resp.status_code != 200 and MARKET_BOT_TOKEN:
+            TG_HTTP_CLIENT.post(f"https://api.telegram.org/bot{MARKET_BOT_TOKEN}/sendMessage", json=payload)
     except Exception as e:
         print(f"Notification error to {chat_id}: {e}", flush=True)
 
@@ -1055,17 +1438,16 @@ def notify_managers(text: str, ticket_id: Optional[int] = None, exclude_id: Opti
 
 def _send_audit_bg(owner_log: str, mod_log: Optional[str] = None):
     try:
-        with httpx.Client(timeout=10.0) as client:
-            if LOG_CHANNEL_ID:
-                client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                    json={'chat_id': LOG_CHANNEL_ID, 'text': owner_log, 'parse_mode': 'HTML'}
-                )
-            if mod_log and MOD_LOG_CHANNEL_ID:
-                client.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                    json={'chat_id': MOD_LOG_CHANNEL_ID, 'text': mod_log, 'parse_mode': 'HTML'}
-                )
+        if LOG_CHANNEL_ID:
+            TG_HTTP_CLIENT.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={'chat_id': LOG_CHANNEL_ID, 'text': owner_log, 'parse_mode': 'HTML'}
+            )
+        if mod_log and MOD_LOG_CHANNEL_ID:
+            TG_HTTP_CLIENT.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                json={'chat_id': MOD_LOG_CHANNEL_ID, 'text': mod_log, 'parse_mode': 'HTML'}
+            )
     except Exception as e:
         print(f"Audit log send error: {e}", flush=True)
 
@@ -1101,13 +1483,13 @@ def delete_telegram_channel_message(channel_type: str, channel_id: str, message_
     if not token or not target_chat or not message_id:
         return False
     try:
-        with httpx.Client(timeout=8.0) as client:
-            resp = client.post(
-                f"https://api.telegram.org/bot{token}/deleteMessage",
-                json={'chat_id': target_chat, 'message_id': int(message_id)}
-            )
-            data = resp.json()
-            return bool(data.get('ok'))
+        resp = TG_HTTP_CLIENT.post(
+            f"https://api.telegram.org/bot{token}/deleteMessage",
+            json={'chat_id': target_chat, 'message_id': int(message_id)},
+            timeout=8.0
+        )
+        data = resp.json()
+        return bool(data.get('ok'))
     except Exception as e:
         print(f"Delete channel message error: {e}", flush=True)
         return False
@@ -1261,19 +1643,19 @@ def save_uploaded_media(file_storage) -> Dict[str, Optional[str]]:
     }
 
 
-def serialize_ticket(conn: sqlite3.Connection, row: sqlite3.Row, viewer_role: str) -> Dict[str, Any]:
-    assigned_name = None
-    if row['assigned_to']:
-        a_role = row['assigned_role'] or get_user_role(row['assigned_to'])
-        prof = get_staff_profile(conn, row['assigned_to'], a_role)
-        assigned_name = prof['display_name']
+def serialize_ticket_fast(
+    row: sqlite3.Row,
+    viewer_role: str,
+    staff_names: Dict[int, str],
+    last_msgs: Dict[int, sqlite3.Row],
+    banned_map: Dict[int, str],
+    timeouts_map: Dict[int, Dict[str, Union[float, str]]],
+    now: float
+) -> Dict[str, Any]:
+    assigned_id = row['assigned_to']
+    assigned_name = staff_names.get(int(assigned_id), 'Unassigned') if assigned_id else 'Unassigned'
 
-    last_msg_sql = (
-        "SELECT body, media_type, created_at FROM messages WHERE ticket_id = ? "
-        + ("" if is_staff_role(viewer_role) else "AND is_internal = 0 ")
-        + "ORDER BY id DESC LIMIT 1"
-    )
-    last_msg = conn.execute(last_msg_sql, (row['id'],)).fetchone()
+    last_msg = last_msgs.get(int(row['id']))
     preview = ""
     if last_msg:
         if last_msg['body']:
@@ -1281,7 +1663,7 @@ def serialize_ticket(conn: sqlite3.Connection, row: sqlite3.Row, viewer_role: st
         elif last_msg['media_type']:
             preview = f"[Attached {last_msg['media_type']}]"
 
-    item = {
+    item: Dict[str, Any] = {
         'id': row['id'],
         'user_id': row['user_id'],
         'user_name': row['user_name'],
@@ -1289,9 +1671,9 @@ def serialize_ticket(conn: sqlite3.Connection, row: sqlite3.Row, viewer_role: st
         'category': row['category'],
         'subject': row['subject'],
         'status': row['status'],
-        'assigned_to': row['assigned_to'],
+        'assigned_to': assigned_id,
         'assigned_role': row['assigned_role'],
-        'assigned_name': assigned_name or 'Unassigned',
+        'assigned_name': assigned_name,
         'created_at': row['created_at'],
         'updated_at': row['updated_at'],
         'closed_at': row['closed_at'],
@@ -1299,9 +1681,30 @@ def serialize_ticket(conn: sqlite3.Connection, row: sqlite3.Row, viewer_role: st
     }
 
     if is_staff_role(viewer_role):
-        item['user_restriction'] = get_user_restriction_info(int(row['user_id']))
+        item['user_restriction'] = build_restriction_info(int(row['user_id']), banned_map, timeouts_map, now)
 
     return item
+
+
+def serialize_ticket(conn: sqlite3.Connection, row: sqlite3.Row, viewer_role: str) -> Dict[str, Any]:
+    assigned_name = 'Unassigned'
+    if row['assigned_to']:
+        a_role = row['assigned_role'] or get_user_role(int(row['assigned_to']))
+        assigned_name = get_staff_profile(conn, int(row['assigned_to']), a_role)['display_name']
+
+    last_msg_sql = (
+        "SELECT body, media_type, created_at FROM messages WHERE ticket_id = ? "
+        + ("" if is_staff_role(viewer_role) else "AND is_internal = 0 ")
+        + "ORDER BY id DESC LIMIT 1"
+    )
+    last_msg = conn.execute(last_msg_sql, (row['id'],)).fetchone()
+    last_msgs = {int(row['id']): last_msg} if last_msg else {}
+    staff_names = {int(row['assigned_to']): assigned_name} if row['assigned_to'] else {}
+
+    return serialize_ticket_fast(
+        row, viewer_role, staff_names, last_msgs,
+        load_banned_users(), load_timeouts(), time.time()
+    )
 
 
 def serialize_message(row: sqlite3.Row) -> Dict[str, Any]:
@@ -1383,20 +1786,28 @@ def proxy_tg_photo(channel_type: str, file_id: str):
     if not token:
         abort(404)
 
+    cache_key = f"{channel_type}:{file_id}"
+    now = time.time()
+    cached_entry = TG_FILE_PATH_CACHE.get(cache_key)
+    file_path = cached_entry[0] if (cached_entry and (now - cached_entry[1]) < TG_FILE_PATH_TTL) else None
+
     try:
-        with httpx.Client(timeout=10.0) as client:
-            meta_resp = client.get(f"https://api.telegram.org/bot{token}/getFile", params={'file_id': file_id})
+        if not file_path:
+            meta_resp = TG_HTTP_CLIENT.get(f"https://api.telegram.org/bot{token}/getFile", params={'file_id': file_id}, timeout=8.0)
             meta = meta_resp.json()
             if not meta.get('ok'):
                 abort(404)
             file_path = meta['result']['file_path']
-            img_resp = client.get(f"https://api.telegram.org/file/bot{token}/{file_path}")
-            if img_resp.status_code != 200:
-                abort(404)
-            ctype = img_resp.headers.get('content-type', 'image/jpeg')
-            resp = Response(img_resp.content, mimetype=ctype)
-            resp.headers['Cache-Control'] = 'private, max-age=3600'
-            return resp
+            TG_FILE_PATH_CACHE[cache_key] = (file_path, now)
+
+        img_resp = TG_HTTP_CLIENT.get(f"https://api.telegram.org/file/bot{token}/{file_path}", timeout=10.0)
+        if img_resp.status_code != 200:
+            TG_FILE_PATH_CACHE.pop(cache_key, None)
+            abort(404)
+        ctype = img_resp.headers.get('content-type', 'image/jpeg')
+        resp = Response(img_resp.content, mimetype=ctype)
+        resp.headers['Cache-Control'] = 'private, max-age=3600'
+        return resp
     except Exception:
         abort(404)
 
@@ -1418,12 +1829,14 @@ def api_me(tg_user):
             "SELECT COUNT(*) AS cnt FROM tickets WHERE user_id = ? AND status != 'closed'",
             (tg_user['id'],)
         ).fetchone()['cnt']
+        ai_enabled = get_app_setting(conn, 'ai_ad_scan_enabled', '1') == '1'
 
     permissions = {
         'view_overview': is_owner_role(role),
         'view_logs': is_staff_role(role),
         'view_log_identities': is_owner_role(role),
         'combo_punish': is_staff_role(role),
+        'use_ai_draft': is_staff_role(role),
         'force_post': is_admin_or_owner_role(role),
         'manage_timeouts': is_staff_role(role),
         'manage_bans': is_admin_or_owner_role(role),
@@ -1441,6 +1854,10 @@ def api_me(tg_user):
         'permissions': permissions,
         'categories': CATEGORIES,
         'tiers': TIER_META,
+        'ai': {
+            'enabled': ai_enabled,
+            'model': OLLAMA_MODEL
+        },
         'open_ticket_count': open_count,
         'max_open_tickets': MAX_OPEN_TICKETS_PER_USER
     })
@@ -1466,8 +1883,28 @@ def api_toggle_availability(tg_user):
 
 
 # ==========================================
-# OWNER-ONLY: OVERVIEW DASHBOARD STATS
+# OWNER-ONLY: OVERVIEW & AI SETTINGS
 # ==========================================
+
+@app.route('/api/owner/ai_settings', methods=['POST'])
+@require_telegram_auth
+def api_owner_ai_settings(tg_user):
+    if not is_owner_role(tg_user['role']):
+        return jsonify({'error': 'Owner only.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    enabled = bool(data.get('enabled', True))
+    with get_db() as conn:
+        set_app_setting(conn, 'ai_ad_scan_enabled', '1' if enabled else '0')
+
+    record_staff_action(
+        tg_user,
+        action_category='other',
+        action_type='AI Ad Scanner Toggle',
+        details=f"AI background ad scanning turned {'ON' if enabled else 'OFF'}"
+    )
+    return jsonify({'ok': True, 'enabled': enabled, 'model': OLLAMA_MODEL})
+
 
 @app.route('/api/owner/overview', methods=['GET'])
 @require_telegram_auth
@@ -1482,7 +1919,7 @@ def api_owner_overview(tg_user):
     sla_cutoff_sec = UNANSWERED_REMINDER_HOURS * 3600
 
     with get_db() as conn:
-        # 1. Daily & 24h post counts
+        # 1. Daily & 24h post counts + AI flagged counts
         main_today = conn.execute(
             "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'main' AND created_at >= ?",
             (today_start_ts,)
@@ -1499,6 +1936,16 @@ def api_owner_overview(tg_user):
             "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'market' AND created_at >= ?",
             (last_24h_ts,)
         ).fetchone()['cnt']
+
+        ai_flagged_pending = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'main' AND ai_verdict IN ('ad', 'maybe') AND action_taken IS NULL AND created_at >= ?",
+            (last_24h_ts,)
+        ).fetchone()['cnt']
+        ai_flagged_today = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = 'main' AND ai_verdict IN ('ad', 'maybe') AND created_at >= ?",
+            (today_start_ts,)
+        ).fetchone()['cnt']
+        ai_enabled = get_app_setting(conn, 'ai_ad_scan_enabled', '1') == '1'
 
         # 2. Active subscribers by tier & method
         active_subs, missing_uids = collect_active_subscribers(conn)
@@ -1522,8 +1969,17 @@ def api_owner_overview(tg_user):
                 'count': tier_counts_map.get(t_code, 0)
             })
 
-        # 3. Open tickets & 4h+ overdue count
+        # 3. Open tickets & 4h+ overdue count (bulk query, no N+1)
         open_rows = conn.execute("SELECT id, status, assigned_to FROM tickets WHERE status != 'closed'").fetchall()
+        last_pub_map: Dict[int, sqlite3.Row] = {}
+        if open_rows:
+            for m_row in conn.execute(
+                "SELECT m.ticket_id, m.sender_role, m.created_at FROM messages m "
+                "INNER JOIN (SELECT ticket_id, MAX(id) AS max_id FROM messages WHERE is_internal = 0 AND sender_role != 'system' GROUP BY ticket_id) latest "
+                "ON m.id = latest.max_id"
+            ).fetchall():
+                last_pub_map[int(m_row['ticket_id'])] = m_row
+
         t_unassigned = 0
         t_assigned = 0
         t_escalated = 0
@@ -1537,12 +1993,7 @@ def api_owner_overview(tg_user):
             else:
                 t_unassigned += 1
 
-            last_pub = conn.execute(
-                "SELECT sender_role, created_at FROM messages "
-                "WHERE ticket_id = ? AND is_internal = 0 AND sender_role != 'system' "
-                "ORDER BY id DESC LIMIT 1",
-                (r['id'],)
-            ).fetchone()
+            last_pub = last_pub_map.get(int(r['id']))
             if last_pub and last_pub['sender_role'] == 'user' and (now - float(last_pub['created_at'])) >= sla_cutoff_sec:
                 t_overdue_4h += 1
 
@@ -1587,6 +2038,13 @@ def api_owner_overview(tg_user):
             'main_24h': main_24h,
             'market_24h': market_24h,
             'total_24h': main_24h + market_24h
+        },
+        'ai': {
+            'enabled': ai_enabled,
+            'online': check_ollama_health(),
+            'model': OLLAMA_MODEL,
+            'flagged_pending': ai_flagged_pending,
+            'flagged_today': ai_flagged_today
         },
         'subscribers': {
             'total': len(active_subs),
@@ -1681,7 +2139,7 @@ def api_force_post(tg_user):
 
 
 # ==========================================
-# TICKETS API
+# TICKETS API & AI DRAFT ASSISTANT
 # ==========================================
 
 @app.route('/api/tickets', methods=['GET'])
@@ -1691,6 +2149,7 @@ def api_list_tickets(tg_user):
     uid = tg_user['id']
     status_filter = (request.args.get('status') or 'all').strip().lower()
     search = (request.args.get('q') or '').strip().lower()
+    is_staff = is_staff_role(role)
 
     with get_db() as conn:
         if is_admin_or_owner_role(role):
@@ -1706,21 +2165,45 @@ def api_list_tickets(tg_user):
                 (uid,)
             ).fetchall()
 
-        results = []
+        # Bulk-load staff display names & latest message previews (eliminates N+1 queries)
+        staff_names: Dict[int, str] = {}
+        for p_row in conn.execute("SELECT user_id, display_name FROM staff_profiles").fetchall():
+            staff_names[int(p_row['user_id'])] = p_row['display_name']
         for r in rows:
-            if status_filter == 'active' and r['status'] == 'closed':
-                continue
-            elif status_filter == 'escalated' and r['status'] != 'escalated':
-                continue
-            elif status_filter == 'closed' and r['status'] != 'closed':
-                continue
+            a_id = r['assigned_to']
+            if a_id and int(a_id) not in staff_names:
+                a_role = r['assigned_role'] or get_user_role(int(a_id))
+                staff_names[int(a_id)] = get_staff_profile(conn, int(a_id), a_role)['display_name']
 
-            item = serialize_ticket(conn, r, role)
-            if search:
-                haystack = f"#{item['id']} {item['subject']} {item['category']} {item['user_name']} {item['username']} {item['user_id']} {item['assigned_name']}".lower()
-                if search not in haystack:
-                    continue
-            results.append(item)
+        last_msgs: Dict[int, sqlite3.Row] = {}
+        if rows:
+            msg_filter = "" if is_staff else "WHERE is_internal = 0 "
+            for m_row in conn.execute(
+                f"SELECT m.ticket_id, m.body, m.media_type, m.created_at FROM messages m "
+                f"INNER JOIN (SELECT ticket_id, MAX(id) AS max_id FROM messages {msg_filter}GROUP BY ticket_id) latest "
+                f"ON m.id = latest.max_id"
+            ).fetchall():
+                last_msgs[int(m_row['ticket_id'])] = m_row
+
+    banned_map = load_banned_users() if is_staff else {}
+    timeouts_map = load_timeouts() if is_staff else {}
+    now = time.time()
+
+    results = []
+    for r in rows:
+        if status_filter == 'active' and r['status'] == 'closed':
+            continue
+        elif status_filter == 'escalated' and r['status'] != 'escalated':
+            continue
+        elif status_filter == 'closed' and r['status'] != 'closed':
+            continue
+
+        item = serialize_ticket_fast(r, role, staff_names, last_msgs, banned_map, timeouts_map, now)
+        if search:
+            haystack = f"#{item['id']} {item['subject']} {item['category']} {item['user_name']} {item['username']} {item['user_id']} {item['assigned_name']}".lower()
+            if search not in haystack:
+                continue
+        results.append(item)
 
     return jsonify({'tickets': results})
 
@@ -1849,6 +2332,110 @@ def api_get_ticket(tg_user, ticket_id: int):
             'messages': [serialize_message(m) for m in msg_rows],
             'can_reply': can_reply_ticket(ticket, tg_user)
         })
+
+
+@app.route('/api/tickets/<int:ticket_id>/ai_draft', methods=['POST'])
+@require_telegram_auth
+def api_ai_draft_ticket(tg_user, ticket_id: int):
+    """Generates a polite BM or English reply draft for staff without exposing internal notes."""
+    if not is_staff_role(tg_user['role']):
+        return jsonify({'error': 'Staff only.'}), 403
+
+    data = request.get_json(silent=True) or {}
+    intent = (data.get('intent') or 'auto').strip().lower()
+    custom_hint = (data.get('custom_hint') or '').strip()[:300]
+
+    with get_db() as conn:
+        ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        if not ticket:
+            return jsonify({'error': 'Ticket not found.'}), 404
+        if not can_view_ticket(ticket, tg_user):
+            return jsonify({'error': 'Access denied.'}), 403
+
+        # ONLY read public non-system messages — NEVER send internal staff notes to AI
+        pub_msgs = conn.execute(
+            "SELECT sender_role, body, media_type FROM messages "
+            "WHERE ticket_id = ? AND is_internal = 0 AND sender_role != 'system' "
+            "ORDER BY id DESC LIMIT 8",
+            (ticket_id,)
+        ).fetchall()
+
+    pub_msgs = list(reversed(pub_msgs))
+    restr = get_user_restriction_info(int(ticket['user_id']))
+
+    restr_lines = []
+    if restr['is_banned']:
+        restr_lines.append(f"Permanently BANNED (Reason: {restr['ban_reason']})")
+    if restr['is_timed_out']:
+        restr_lines.append(f"Currently TIMED OUT ({restr['timeout_remaining']} left — Reason: {restr['timeout_reason']})")
+    if not restr_lines:
+        restr_lines.append("No active ban or timeout.")
+
+    convo_lines = []
+    for m in pub_msgs:
+        speaker = "Student" if m['sender_role'] == 'user' else "Staff"
+        txt = (m['body'] or '').strip()
+        if not txt and m['media_type']:
+            txt = f"[Sent {m['media_type']} attachment]"
+        if txt:
+            convo_lines.append(f"{speaker}: {txt[:500]}")
+
+    intent_instruction = "Write a helpful, polite reply addressing the student's latest message."
+    if intent == 'explain_rule':
+        intent_instruction = (
+            "Politely decline the appeal and clearly explain the relevant rule so the student understands why the action stands."
+        )
+    elif intent == 'approve':
+        intent_instruction = (
+            "Politely confirm that their request/appeal has been approved or resolved, and remind them to follow the channel rules going forward."
+        )
+    elif intent == 'custom' and custom_hint:
+        intent_instruction = f"Turn this short staff instruction into a complete, polite response to the student: \"{custom_hint}\""
+
+    system_prompt = (
+        "You are a helpful, polite student support moderator for UiTM Tapah Confession Bot (@TapahConfessionBot) and Marketplace Bot (@MarketTapahBot). "
+        "Official rules to reference accurately when relevant:\n"
+        "- Advertisements, selling, preloved items, food orders, and paid services are strictly banned in the Main Confession channel (1-week timeout penalty) and must be posted in @MarketTapahBot.\n"
+        "- Users can end a timeout early by purchasing a 'Clear Timeout' pass for 200 Stars in the Subscription Store, or wait until the timer ends.\n"
+        "- To delete a live post, users must forward the actual post from the channel to the bot (typing the word 'delete' triggers a 1-minute timeout).\n"
+        "- Subscriptions improve queue speed and media limits and are non-refundable.\n"
+        "Language rule: Match the language used by the student (natural, polite Bahasa Melayu if the student wrote in BM, or natural English if in English). "
+        "Use clear BM phrasing (e.g., 'menamatkan tempoh timeout lebih awal', never awkward machine translations). "
+        "Keep the reply concise (2 to 4 sentences), warm, and ready to send without placeholders."
+    )
+
+    user_prompt = (
+        f"Ticket Category: {ticket['category']}\n"
+        f"Subject: {ticket['subject']}\n"
+        f"Student Restriction Status: {'; '.join(restr_lines)}\n\n"
+        f"Conversation:\n" + ("\n".join(convo_lines) if convo_lines else "Student opened a ticket without text.") + "\n\n"
+        f"Task: {intent_instruction}"
+    )
+
+    t0 = time.time()
+    try:
+        draft = query_ollama_chat(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            json_mode=False,
+            max_tokens=200,
+            temperature=0.35,
+            high_priority=True
+        )
+    except Exception as e:
+        print(f"AI ticket draft error: {e}", flush=True)
+        return jsonify({'error': 'Local AI (Ollama) is currently busy or offline. Please try again in a few seconds.'}), 503
+
+    elapsed = round(time.time() - t0, 1)
+    if not draft:
+        return jsonify({'error': 'AI returned an empty draft. Please try again.'}), 502
+
+    return jsonify({
+        'ok': True,
+        'draft': draft,
+        'elapsed': elapsed,
+        'model': OLLAMA_MODEL
+    })
 
 
 @app.route('/api/tickets/<int:ticket_id>/messages', methods=['POST'])
@@ -2150,7 +2737,7 @@ def api_reopen_ticket(tg_user, ticket_id: int):
 
 
 # ==========================================
-# SEPARATE POST LOGS (DEFAULT LAST 24 HOURS) & COMBO PUNISH API
+# SEPARATE POST LOGS (DEFAULT LAST 24 HOURS, AI FLAGGING) & COMBO PUNISH API
 # ==========================================
 
 @app.route('/api/logs', methods=['GET'])
@@ -2164,6 +2751,7 @@ def api_list_post_logs(tg_user):
     if channel not in ('main', 'market'):
         channel = 'main'
     search = (request.args.get('q') or '').strip().lower()
+    ai_only = request.args.get('ai_only') == '1'
 
     # Default to previous 24 hours; pass hours=0 for All Time
     try:
@@ -2182,17 +2770,31 @@ def api_list_post_logs(tg_user):
     watched_ids = load_id_file('watched_users.txt') if is_owner_role(role) else set()
     owner_view = is_owner_role(role)
 
+    cutoff_ts = (time.time() - (hours * 3600)) if hours > 0 else 0
+
     sql = "SELECT * FROM post_logs WHERE channel_type = ?"
     params: List[Any] = [channel]
     if hours > 0:
-        cutoff_ts = time.time() - (hours * 3600)
         sql += " AND created_at >= ?"
         params.append(cutoff_ts)
+    if ai_only:
+        sql += " AND ai_verdict IN ('ad', 'maybe') AND action_taken IS NULL"
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(limit * 2 if search else limit)
 
     with get_db() as conn:
         rows = conn.execute(sql, params).fetchall()
+        if hours > 0:
+            ai_flagged_count = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = ? AND ai_verdict IN ('ad', 'maybe') AND action_taken IS NULL AND created_at >= ?",
+                (channel, cutoff_ts)
+            ).fetchone()['cnt']
+        else:
+            ai_flagged_count = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM post_logs WHERE channel_type = ? AND ai_verdict IN ('ad', 'maybe') AND action_taken IS NULL",
+                (channel,)
+            ).fetchone()['cnt']
+        ai_enabled = get_app_setting(conn, 'ai_ad_scan_enabled', '1') == '1'
 
     logs = []
     for r in rows:
@@ -2203,9 +2805,9 @@ def api_list_post_logs(tg_user):
 
         if search:
             if owner_view:
-                haystack = f"{uid} {r['user_name']} {r['username'] or ''} {content} {r['message_id']}".lower()
+                haystack = f"{uid} {r['user_name']} {r['username'] or ''} {content} {r['message_id']} {r['ai_reason'] or ''}".lower()
             else:
-                haystack = f"{uid} {content} {r['message_id']}".lower()
+                haystack = f"{uid} {content} {r['message_id']} {r['ai_reason'] or ''}".lower()
             if search not in haystack:
                 continue
 
@@ -2226,6 +2828,9 @@ def api_list_post_logs(tg_user):
             'actioned_by_name': r['actioned_by_name'],
             'action_taken': r['action_taken'],
             'actioned_at': r['actioned_at'],
+            'ai_verdict': r['ai_verdict'],
+            'ai_confidence': r['ai_confidence'],
+            'ai_reason': r['ai_reason'],
             'user_name': r['user_name'] if owner_view else None,
             'username': (r['username'] or '') if owner_view else None,
             'is_watched': (uid in watched_ids) if owner_view else False
@@ -2241,8 +2846,40 @@ def api_list_post_logs(tg_user):
         'channel': channel,
         'hours': hours,
         'count': len(logs),
+        'ai_flagged_count': ai_flagged_count,
+        'ai_enabled': ai_enabled,
         'main_queue_count': main_queue_count
     })
+
+
+@app.route('/api/logs/<int:log_id>/dismiss_ai', methods=['POST'])
+@require_telegram_auth
+def api_dismiss_ai_flag(tg_user, log_id: int):
+    if not is_staff_role(tg_user['role']):
+        return jsonify({'error': 'Staff only.'}), 403
+
+    with get_db() as conn:
+        row = conn.execute("SELECT id, user_id, message_id FROM post_logs WHERE id = ?", (log_id,)).fetchone()
+        if not row:
+            return jsonify({'error': 'Log entry not found.'}), 404
+
+        prof = get_staff_profile(conn, tg_user['id'], tg_user['role'])
+        staff_name = prof['display_name']
+        conn.execute(
+            "UPDATE post_logs SET ai_verdict = 'dismissed', ai_reason = ?, ai_checked_at = ? WHERE id = ?",
+            (f"Dismissed by {staff_name}", time.time(), log_id)
+        )
+        conn.commit()
+
+    record_staff_action(
+        tg_user,
+        action_category='other',
+        action_type='Dismiss AI Flag',
+        target_id=int(row['user_id']),
+        channel_type='main',
+        details=f"Dismissed AI ad flag on Msg #{row['message_id']}"
+    )
+    return jsonify({'ok': True, 'log_id': log_id})
 
 
 @app.route('/api/logs/<int:log_id>/combo_punish', methods=['POST'])
@@ -2900,15 +3537,18 @@ def api_list_staff(tg_user):
     with get_db() as conn:
         dir_map = get_directory_map(conn)
 
+        # Open ticket counts per staff member in 1 query
+        open_counts: Dict[int, int] = {}
+        for c_row in conn.execute(
+            "SELECT assigned_to, COUNT(*) AS cnt FROM tickets WHERE assigned_to IS NOT NULL AND status != 'closed' GROUP BY assigned_to"
+        ).fetchall():
+            open_counts[int(c_row['assigned_to'])] = int(c_row['cnt'])
+
         # Owner first
         owner_prof = get_staff_profile(conn, OWNER_ID, 'owner')
         owner_info = dir_map.get(OWNER_ID, {})
         if not (owner_info.get('user_name') or owner_info.get('username')):
             missing_uids.append(OWNER_ID)
-        owner_open = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
-            (OWNER_ID,)
-        ).fetchone()['cnt']
         staff_list.append({
             'user_id': OWNER_ID,
             'role': 'owner',
@@ -2916,7 +3556,7 @@ def api_list_staff(tg_user):
             'username': owner_info.get('username') or '',
             'display_name': owner_prof['display_name'],
             'is_available': bool(owner_prof['is_available']),
-            'open_tickets': owner_open
+            'open_tickets': open_counts.get(OWNER_ID, 0)
         })
 
         # Admins
@@ -2925,10 +3565,6 @@ def api_list_staff(tg_user):
             info = dir_map.get(uid, {})
             if not (info.get('user_name') or info.get('username')):
                 missing_uids.append(uid)
-            open_cnt = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
-                (uid,)
-            ).fetchone()['cnt']
             staff_list.append({
                 'user_id': uid,
                 'role': 'admin',
@@ -2936,7 +3572,7 @@ def api_list_staff(tg_user):
                 'username': info.get('username') or '',
                 'display_name': prof['display_name'],
                 'is_available': bool(prof['is_available']),
-                'open_tickets': open_cnt
+                'open_tickets': open_counts.get(uid, 0)
             })
 
         # Moderators
@@ -2945,10 +3581,6 @@ def api_list_staff(tg_user):
             info = dir_map.get(uid, {})
             if not (info.get('user_name') or info.get('username')):
                 missing_uids.append(uid)
-            open_cnt = conn.execute(
-                "SELECT COUNT(*) AS cnt FROM tickets WHERE assigned_to = ? AND status != 'closed'",
-                (uid,)
-            ).fetchone()['cnt']
             staff_list.append({
                 'user_id': uid,
                 'role': 'moderator',
@@ -2956,7 +3588,7 @@ def api_list_staff(tg_user):
                 'username': info.get('username') or '',
                 'display_name': prof['display_name'],
                 'is_available': bool(prof['is_available']),
-                'open_tickets': open_cnt
+                'open_tickets': open_counts.get(uid, 0)
             })
 
     if missing_uids:
@@ -3029,11 +3661,19 @@ def api_list_staff_actions(tg_user):
         dir_map = get_directory_map(conn)
         rows = conn.execute(sql, params).fetchall()
 
+        staff_names: Dict[int, str] = {}
+        for p_row in conn.execute("SELECT user_id, display_name FROM staff_profiles").fetchall():
+            staff_names[int(p_row['user_id'])] = p_row['display_name']
+
         actions = []
         for r in rows:
             a_id = int(r['actor_id'])
             a_role = r['actor_role'] or get_user_role(a_id)
-            a_prof = get_staff_profile(conn, a_id, a_role)
+            if a_id > 0:
+                a_disp = staff_names.get(a_id) or get_staff_profile(conn, a_id, a_role)['display_name']
+            else:
+                a_disp = 'System'
+
             a_info = dir_map.get(a_id, {}) if a_id > 0 else {}
             actor_real_name = r['actor_name'] or a_info.get('user_name') or ''
             actor_username = r['actor_username'] or a_info.get('username') or ''
@@ -3053,7 +3693,7 @@ def api_list_staff_actions(tg_user):
             entry = {
                 'id': r['id'],
                 'actor_id': a_id,
-                'actor_display_name': a_prof['display_name'] if a_id > 0 else 'System',
+                'actor_display_name': a_disp,
                 'actor_name': actor_real_name,
                 'actor_username': actor_username,
                 'actor_role': a_role,
@@ -3092,7 +3732,8 @@ if __name__ == '__main__':
     init_db()
     threading.Thread(target=auto_close_worker, daemon=True).start()
     threading.Thread(target=ticket_sla_reminder_worker, daemon=True).start()
+    threading.Thread(target=ai_ad_scanner_worker, daemon=True).start()
     threading.Thread(target=identity_resolver_worker, daemon=True).start()
     preload_existing_identities()
-    print(f"--- Dashboard & Ticket Mini App Backend listening on 0.0.0.0:{TICKET_APP_PORT} ---", flush=True)
+    print(f"--- Dashboard & Ticket Mini App Backend listening on 0.0.0.0:{TICKET_APP_PORT} (AI: {OLLAMA_MODEL}) ---", flush=True)
     serve(app, host='0.0.0.0', port=TICKET_APP_PORT, threads=8)
