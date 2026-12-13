@@ -97,6 +97,10 @@
       border-color: var(--amber-border);
       background: linear-gradient(180deg, var(--amber-bg), var(--secondary-bg) 60%);
     }
+    .card.ai-panel-card {
+      border-color: var(--ai-border);
+      background: linear-gradient(180deg, var(--ai-bg), var(--secondary-bg) 35%);
+    }
     .ticket-card { cursor: pointer; transition: opacity 0.15s; }
     .ticket-card:active { opacity: 0.75; }
 
@@ -119,6 +123,15 @@
     .log-photo {
       max-width: 100%; max-height: 260px; border-radius: 8px;
       margin-top: 8px; display: block; cursor: pointer;
+    }
+
+    .example-item {
+      background: var(--bg); border: 1px solid var(--border);
+      border-radius: 10px; padding: 9px 10px; margin-top: 8px;
+    }
+    .example-text {
+      margin-top: 6px; font-size: 12.5px; color: var(--text);
+      white-space: pre-wrap; word-break: break-word; line-height: 1.4;
     }
 
     .ai-flag-banner {
@@ -711,6 +724,9 @@
     let PERMS = {};
     let MY_STAFF_PROFILE = null;
     let AI_META = { enabled: true, model: 'gemma3:4b' };
+    let AI_EXAMPLES_OPEN = false;
+    let AI_EXAMPLES_FILTER = 'all';
+    let AI_EXAMPLES_CACHE = [];
     let CURRENT_TAB = 'tickets';
     let TICKET_FILTER = 'all';
     let LOG_CHANNEL = 'main';
@@ -1012,7 +1028,7 @@
     }
 
     // ==========================================
-    // OWNER-ONLY: OVERVIEW TAB
+    // OWNER-ONLY: OVERVIEW & AI LEARNED EXAMPLES PANEL
     // ==========================================
 
     async function loadOverview() {
@@ -1034,8 +1050,11 @@
           ? `<span class="badge assigned">🟢 ${escapeHtml(ai.model || 'gemma3:4b')}</span>`
           : `<span class="badge danger">🔴 AI Offline</span>`;
         const aiToggleBtn = ai.enabled
-          ? `<button class="btn secondary sm" onclick="toggleOwnerAiScan(false)">⏸️ Pause AI Scan</button>`
-          : `<button class="btn ai sm" onclick="toggleOwnerAiScan(true)">▶️ Enable AI Scan</button>`;
+          ? `<button class="btn secondary sm" onclick="toggleOwnerAiScan(false)">⏸️ Pause Scan</button>`
+          : `<button class="btn ai sm" onclick="toggleOwnerAiScan(true)">▶️ Enable Scan</button>`;
+        const examplesBtnLabel = AI_EXAMPLES_OPEN
+          ? `▲ Hide Examples (${ai.learned_examples || 0})`
+          : `🧠 Examples (${ai.learned_examples || 0})`;
 
         const modeBadge = q.bot_active
           ? '<span class="badge assigned">🟢 Active Mode</span>'
@@ -1069,20 +1088,44 @@
               <div class="section-heading" style="margin:0;">🤖 Local AI Assistant</div>
               ${aiOnlineBadge}
             </div>
-            <div class="kpi-grid-2">
+            <div class="kpi-grid-3">
               <div class="kpi-box ${(ai.flagged_pending || 0) > 0 ? 'ai-box' : ''}" style="cursor:pointer;" onclick="jumpToAiFlaggedLogs()">
                 <div class="kpi-val">${ai.flagged_pending || 0}</div>
-                <div class="kpi-lbl">Pending AI Flags (24h) →</div>
+                <div class="kpi-lbl">Pending Flags →</div>
               </div>
               <div class="kpi-box">
                 <div class="kpi-val">${ai.flagged_today || 0}</div>
-                <div class="kpi-lbl">AI Flagged Today</div>
+                <div class="kpi-lbl">Flagged Today</div>
+              </div>
+              <div class="kpi-box ${AI_EXAMPLES_OPEN ? 'ai-box' : ''}" style="cursor:pointer;" onclick="toggleAiExamplesPanel()">
+                <div class="kpi-val" id="aiLearnedCountVal">${ai.learned_examples || 0}</div>
+                <div class="kpi-lbl">🧠 Learned</div>
               </div>
             </div>
-            <div class="row-between" style="margin-top:10px;">
-              <span class="ticket-meta">Ad Scanner: <b>${ai.enabled ? 'Active' : 'Paused'}</b></span>
-              ${aiToggleBtn}
+            <div class="row-between" style="margin-top:10px; flex-wrap:wrap;">
+              <span class="ticket-meta">Scanner: <b>${ai.enabled ? 'Active' : 'Paused'}</b></span>
+              <div class="row-wrap">
+                <button id="toggleAiExamplesBtn" class="btn secondary sm" onclick="toggleAiExamplesPanel()">${examplesBtnLabel}</button>
+                ${aiToggleBtn}
+              </div>
             </div>
+          </div>
+
+          <!-- EXPANDABLE OWNER LEARNED EXAMPLES PANEL -->
+          <div id="aiExamplesPanel" class="card ai-panel-card ${AI_EXAMPLES_OPEN ? '' : 'hidden'}">
+            <div class="row-between">
+              <div class="section-heading" style="margin:0;">🧠 AI Learned Examples</div>
+              <button class="btn secondary sm" onclick="loadAiExamples()">🔄 Refresh</button>
+            </div>
+            <div class="ticket-meta" style="margin-top:4px;">
+              Up to 5 recent dismissed flags (Not an Ad) and 5 removed ads (Real Ad) guide <code>${escapeHtml(ai.model || 'gemma3:4b')}</code> before every scan. Remove any accidental dismissal below.
+            </div>
+            <div class="filter-bar" style="margin-top:8px; margin-bottom:4px;">
+              <button class="chip ${AI_EXAMPLES_FILTER === 'all' ? 'active' : ''}" onclick="setAiExamplesFilter('all', this)">All</button>
+              <button class="chip ${AI_EXAMPLES_FILTER === 'not_ad' ? 'active' : ''}" onclick="setAiExamplesFilter('not_ad', this)">✅ Not an Ad</button>
+              <button class="chip ${AI_EXAMPLES_FILTER === 'real_ad' ? 'active' : ''}" onclick="setAiExamplesFilter('real_ad', this)">🚫 Real Ad</button>
+            </div>
+            <div id="aiExamplesList"></div>
           </div>
 
           <!-- DAILY POST COUNTS -->
@@ -1191,8 +1234,108 @@
             </div>
           </div>
         `;
+
+        if (AI_EXAMPLES_OPEN) {
+          loadAiExamples();
+        }
       } catch (e) {
         box.innerHTML = `<div class="empty-state">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    function toggleAiExamplesPanel() {
+      AI_EXAMPLES_OPEN = !AI_EXAMPLES_OPEN;
+      const panel = document.getElementById('aiExamplesPanel');
+      const btn = document.getElementById('toggleAiExamplesBtn');
+      const countEl = document.getElementById('aiLearnedCountVal');
+      const cnt = countEl ? countEl.textContent : '0';
+
+      if (panel) panel.classList.toggle('hidden', !AI_EXAMPLES_OPEN);
+      if (btn) {
+        btn.textContent = AI_EXAMPLES_OPEN ? `▲ Hide Examples (${cnt})` : `🧠 Examples (${cnt})`;
+      }
+      if (AI_EXAMPLES_OPEN) {
+        loadAiExamples();
+      }
+    }
+
+    function setAiExamplesFilter(filterVal, btnEl) {
+      AI_EXAMPLES_FILTER = filterVal;
+      if (btnEl && btnEl.parentElement) {
+        btnEl.parentElement.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+        btnEl.classList.add('active');
+      }
+      renderAiExamplesList();
+    }
+
+    async function loadAiExamples() {
+      const box = document.getElementById('aiExamplesList');
+      if (!box) return;
+      box.innerHTML = '<div class="ticket-meta" style="padding:10px 0;">Loading learned examples...</div>';
+      try {
+        const data = await apiFetch('/api/owner/ai_examples');
+        AI_EXAMPLES_CACHE = data.examples || [];
+        const cnt = AI_EXAMPLES_CACHE.length;
+        const countEl = document.getElementById('aiLearnedCountVal');
+        const btn = document.getElementById('toggleAiExamplesBtn');
+        if (countEl) countEl.textContent = String(cnt);
+        if (btn) btn.textContent = AI_EXAMPLES_OPEN ? `▲ Hide Examples (${cnt})` : `🧠 Examples (${cnt})`;
+        renderAiExamplesList();
+      } catch (e) {
+        box.innerHTML = `<div class="ticket-meta" style="padding:10px 0; color:#f87171;">${escapeHtml(e.message)}</div>`;
+      }
+    }
+
+    function renderAiExamplesList() {
+      const box = document.getElementById('aiExamplesList');
+      if (!box) return;
+      const filtered = AI_EXAMPLES_CACHE.filter(ex => {
+        if (AI_EXAMPLES_FILTER === 'all') return true;
+        return ex.label === AI_EXAMPLES_FILTER;
+      });
+
+      if (!filtered.length) {
+        box.innerHTML = '<div class="ticket-meta" style="padding:12px 0; text-align:center;">No learned examples in this category yet. Dismissing AI flags or removing Main Channel ads will populate this automatically.</div>';
+        return;
+      }
+
+      box.innerHTML = filtered.map(ex => {
+        const isNotAd = ex.label === 'not_ad';
+        const badgeHtml = isNotAd
+          ? '<span class="badge assigned">✅ Not an Ad</span>'
+          : '<span class="badge danger">🚫 Real Ad</span>';
+
+        return `
+          <div class="example-item">
+            <div class="row-between">
+              <div class="row-wrap">
+                ${badgeHtml}
+                <span class="ticket-meta">Msg #${ex.message_id} • ${formatTime(ex.event_ts)}</span>
+              </div>
+              <button class="btn danger sm" onclick="removeAiExample(${ex.id}, ${ex.message_id})">🗑️ Remove</button>
+            </div>
+            <div class="ticket-meta" style="margin-top:4px;">${escapeHtml(ex.source_note || '')}</div>
+            <div class="example-text">${escapeHtml(ex.content || ex.snippet || '')}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function removeAiExample(logId, msgId) {
+      const ok = await openModal({
+        title: 'Remove AI Training Example',
+        desc: `Stop using Msg #${msgId} as a reference example for gemma3:4b? (The post log itself stays in your history.)`,
+        confirmText: 'Remove Example',
+        confirmClass: 'danger'
+      });
+      if (!ok) return;
+
+      try {
+        await apiFetch(`/api/owner/ai_examples/${logId}`, { method: 'DELETE' });
+        showToast(`Removed Msg #${msgId} from AI examples`);
+        loadAiExamples();
+      } catch (e) {
+        showToast(e.message);
       }
     }
 
@@ -1417,7 +1560,7 @@
     async function dismissAiFlag(logId) {
       try {
         await apiFetch(`/api/logs/${logId}/dismiss_ai`, { method: 'POST' });
-        showToast('AI flag dismissed');
+        showToast('AI flag dismissed & added to AI learning');
         loadLogs();
       } catch (e) {
         showToast(e.message);
